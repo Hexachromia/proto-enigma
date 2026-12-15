@@ -1,6 +1,6 @@
 name: Build plugin
 
-# Tahap 0: buat kerangka plugin Forge dengan alat resminya, tampilkan isinya, lalu bangun .nro
+# Membangun plugin pelacak Spirit Gauge (kode ada di plugin/lib.rs)
 on:
   workflow_dispatch:
   push:
@@ -21,44 +21,23 @@ jobs:
       - name: Install cargo-mhgu-forge
         run: cargo install cargo-mhgu-forge
 
-      - name: Create scaffold
+      - name: Create project from official scaffold and use our code
         run: |
-          cargo forge new probe
-          cd probe
-          {
-            echo "===== FILE LIST ====="
-            find . -type f -not -path './target/*' -not -path './.git/*' | sort
-            for f in Cargo.toml rust-toolchain rust-toolchain.toml .cargo/config.toml .cargo/config build.rs src/lib.rs src/main.rs; do
-              if [ -f "$f" ]; then
-                echo
-                echo "===== $f ====="
-                cat "$f"
-              fi
-            done
-          } | tee ../scaffold_dump.txt
+          cargo forge new spiritprobe
+          cp plugin/lib.rs spiritprobe/src/lib.rs
 
       - name: Build
         run: |
           set -o pipefail
-          cd probe
+          cd spiritprobe
           cargo forge build --release 2>&1 | tee ../build_log.txt
 
       - name: Collect output
         if: always()
         run: |
           mkdir -p out
-          cp scaffold_dump.txt out/ || true
           cp build_log.txt out/ || true
-          # Salin kode sumber API Forge (versi yang terpasang) supaya kode plugin berikutnya akurat
-          for d in $(ls -d ~/.cargo/registry/src/*/mhgu-forge-2* ~/.cargo/registry/src/*/mhgu-forge-macros-2* ~/.cargo/registry/src/*/mhgu-forge-rt-2* 2>/dev/null); do
-            echo "##### $d" >> out/forge_api.txt
-            find "$d" -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'README.md' \) | sort | while read f; do
-              echo "===== $f" >> out/forge_api.txt
-              cat "$f" >> out/forge_api.txt
-            done
-          done
-          ls -la out/forge_api.txt || true
-          find probe -maxdepth 2 -name '*.nro' -exec cp {} out/ \; || true
+          find spiritprobe -maxdepth 2 -name '*.nro' -exec cp {} out/ \; || true
           ls -la out
 
       - name: Upload
