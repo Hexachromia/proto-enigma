@@ -13,6 +13,11 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      - name: Install ARM linker
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-arm-none-eabi
+
       - name: Install cargo-mhgu-forge
         run: cargo install cargo-mhgu-forge
 
@@ -34,6 +39,7 @@ jobs:
 
       - name: Build
         run: |
+          set -o pipefail
           cd probe
           cargo forge build --release 2>&1 | tee ../build_log.txt
 
@@ -43,6 +49,15 @@ jobs:
           mkdir -p out
           cp scaffold_dump.txt out/ || true
           cp build_log.txt out/ || true
+          # Salin kode sumber API Forge (versi yang terpasang) supaya kode plugin berikutnya akurat
+          for d in $(ls -d ~/.cargo/registry/src/*/mhgu-forge-2* ~/.cargo/registry/src/*/mhgu-forge-macros-2* ~/.cargo/registry/src/*/mhgu-forge-rt-2* 2>/dev/null); do
+            echo "##### $d" >> out/forge_api.txt
+            find "$d" -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name 'README.md' \) | sort | while read f; do
+              echo "===== $f" >> out/forge_api.txt
+              cat "$f" >> out/forge_api.txt
+            done
+          done
+          ls -la out/forge_api.txt || true
           find probe -maxdepth 2 -name '*.nro' -exec cp {} out/ \; || true
           ls -la out
 
