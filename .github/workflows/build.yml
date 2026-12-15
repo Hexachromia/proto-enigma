@@ -1,0 +1,54 @@
+name: Build plugin
+
+# Tahap 0: buat kerangka plugin Forge dengan alat resminya, tampilkan isinya, lalu bangun .nro
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install cargo-mhgu-forge
+        run: cargo install cargo-mhgu-forge
+
+      - name: Create scaffold
+        run: |
+          cargo forge new probe
+          cd probe
+          {
+            echo "===== FILE LIST ====="
+            find . -type f -not -path './target/*' -not -path './.git/*' | sort
+            for f in Cargo.toml rust-toolchain rust-toolchain.toml .cargo/config.toml .cargo/config build.rs src/lib.rs src/main.rs; do
+              if [ -f "$f" ]; then
+                echo
+                echo "===== $f ====="
+                cat "$f"
+              fi
+            done
+          } | tee ../scaffold_dump.txt
+
+      - name: Build
+        run: |
+          cd probe
+          cargo forge build --release 2>&1 | tee ../build_log.txt
+
+      - name: Collect output
+        if: always()
+        run: |
+          mkdir -p out
+          cp scaffold_dump.txt out/ || true
+          cp build_log.txt out/ || true
+          find probe -maxdepth 2 -name '*.nro' -exec cp {} out/ \; || true
+          ls -la out
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: plugin-build
+          path: out/
