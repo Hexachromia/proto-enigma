@@ -1,7 +1,9 @@
 #![no_std]
 
-// Spirit probe v7: plugin pelacak. Tidak mengubah apa pun di game, hanya mencatat ke log.
+// Spirit probe v8: plugin pelacak. Tidak mengubah apa pun di game, hanya mencatat ke log.
 // Aman: tidak memanggil fungsi game dan tidak ada panggilan virtual. Hanya membaca memori.
+// Tambahan v8: mencatat dua variabel global game yang dipakai plugin Monado untuk menemukan
+// objek senjata (offset 0x18509e8 dan 0x188a0d4 dari text_addr), beserta vtable objeknya.
 // Fokus: objek hunter (alamatnya ada di sPlayer+0x1c, vtable 0x194cf64 di build ini) dan objek-objek
 // yang ditunjuk olehnya (senjata, dsb). Spirit Gauge diduga ada di salah satunya.
 // Baris log memakai error! supaya tetap tampil walau level log Forge diset "error".
@@ -29,6 +31,8 @@ const HEAP_HI: u32 = 0x1e00_0000;
 const IMG_LO: u32 = 0x0020_0000;
 const IMG_HI: u32 = 0x0240_0000;
 
+const GLOBAL_A: u32 = 0x0185_09e8;
+const GLOBAL_B: u32 = 0x0188_a0d4;
 const HUNTER_SLOT: u32 = 0x1c; // sPlayer+0x1c
 const HUNTER_VTBL: u32 = 0x0194_cf64;
 
@@ -46,6 +50,8 @@ struct SpiritProbe {
     hunter: u32,
     hunter_since: u32,
     next_id: u32,
+    ga: u32,
+    gb: u32,
     targets: Vec<Target>,
 }
 
@@ -126,13 +132,15 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v7 loaded");
+        error!("[SP] v8 loaded");
         Self {
             frames: 0,
             player_base: 0,
             hunter: 0,
             hunter_since: 0,
             next_id: 0,
+            ga: 0,
+            gb: 0,
             targets: Vec::new(),
         }
     }
@@ -180,6 +188,21 @@ impl forge::Plugin for SpiritProbe {
                         );
                     }
                 }
+            }
+        }
+        if f % 10 == 0 {
+            let base = forge::mem::text_addr();
+            let a = rd32(base + GLOBAL_A);
+            let b = rd32(base + GLOBAL_B);
+            if a != self.ga || b != self.gb {
+                self.ga = a;
+                self.gb = b;
+                let va = if looks_like_object(a) { rd32(a) } else { 0 };
+                let vb = if looks_like_object(b) { rd32(b) } else { 0 };
+                error!(
+                    "[SP] f={} globalA={:#x} vtbl={:#x} globalB={:#x} vtbl={:#x} hunter={:#x}",
+                    f, a, va, b, vb, self.hunter
+                );
             }
         }
         if f % TICK_EVERY == 0 {
