@@ -1,8 +1,10 @@
 #![no_std]
 
-// Spirit probe v4: plugin pelacak. Tidak mengubah apa pun di game, hanya mencatat ke log.
-// Aman: tidak menelusuri pointer dan tidak memanggil fungsi game. Hanya membaca memori
-// dari beberapa singleton yang pasti valid, lalu mencatat nilai yang berubah (kandidat Spirit Gauge).
+// Spirit probe v5: plugin pelacak. Tidak mengubah apa pun di game, hanya mencatat ke log.
+// Aman: tidak memanggil fungsi game dan tidak ada panggilan virtual. Hanya membaca memori.
+// Cara kerja: cari pointer di dalam singleton yang menunjuk ke sesuatu yang mirip objek game
+// (kata pertamanya adalah alamat vtable di dalam program utama), lalu pantau isi objek itu.
+// Spirit Gauge diduga ada di objek hunter, bukan di singleton.
 // Baris log memakai error! supaya tetap tampil walau level log Forge diset "error".
 
 extern crate alloc;
@@ -14,24 +16,38 @@ use forge::singleton::SingletonManager;
 
 const BUILD_AT_FRAME: u32 = 120;
 const MAX_BYTES: usize = 0xA000;
-const NOISY_CHANGES: u16 = 60;
-const MAX_LINES_PER_OFFSET: u8 = 16;
-const MAX_LINES_PER_FRAME: u32 = 30;
+const SCAN_EVERY: u32 = 30;
+const TICK_EVERY: u32 = 300;
+const MAX_TARGETS: usize = 64;
+const WIN_WORDS: usize = 0x200; // 0x800 byte per objek
+const NOISY_CHANGES: u16 = 40;
+const MAX_LINES_PER_OFFSET: u8 = 8;
+const MAX_LINES_PER_FRAME: u32 = 40;
 
-const ROOTS: [&str; 7] = [
+// Rentang alamat heap dan rentang program utama (tempat vtable berada).
+const HEAP_LO: u32 = 0x0800_0000;
+const HEAP_HI: u32 = 0x1e00_0000;
+const IMG_LO: u32 = 0x0020_0000;
+const IMG_HI: u32 = 0x0240_0000;
+
+const ROOTS: [&str; 6] = [
     "sPlayer",
     "sUI",
     "sUIObject",
     "sEquip",
     "sHunterArts",
-    "sHitcheck",
     "sGameControl",
 ];
 
-struct Watch {
+struct Root {
     name: &'static str,
     base: u32,
     words: usize,
+}
+
+struct Target {
+    id: u32,
+    ptr: u32,
     snap: Vec<u32>,
     changes: Vec<u16>,
     lines: Vec<u8>,
@@ -40,38 +56,26 @@ struct Watch {
 struct SpiritProbe {
     frames: u32,
     built: bool,
-    watches: Vec<Watch>,
+    full_warned: bool,
+    roots: Vec<Root>,
+    targets: Vec<Target>,
 }
 
 fn rd32(addr: u32) -> u32 {
     unsafe { core::ptr::read_unaligned(addr as *const u32) }
 }
 
-fn build_watches() -> Vec<Watch> {
-    let mut v: Vec<Watch> = Vec::new();
+fn build_roots() -> Vec<Root> {
+    let mut v: Vec<Root> = Vec::new();
     for root in ROOTS {
         if let Some(s) = SingletonManager::get_by_name(root) {
             let base = (&*s) as *const MtObject as u32;
             let size = s.dti().size().min(MAX_BYTES);
-            let words = size / 4;
-
-            let mut snap: Vec<u32> = Vec::with_capacity(words);
-            for k in 0..words {
-                snap.push(rd32(base + (k as u32) * 4));
-            }
-            let mut changes: Vec<u16> = Vec::with_capacity(words);
-            changes.resize(words, 0);
-            let mut lines: Vec<u8> = Vec::with_capacity(words);
-            lines.resize(words, 0);
-
-            error!("[SP] watch {} at {:#x} size=0x{:x}", root, base, size);
-            v.push(Watch {
+            error!("[SP] root {} at {:#x} size=0x{:x}", root, base, size);
+            v.push(Root {
                 name: root,
                 base,
-                words,
-                snap,
-                changes,
-                lines,
+                words: size / 4,
             });
         } else {
             error!("[SP] singleton {} not found", root);
@@ -80,27 +84,78 @@ fn build_watches() -> Vec<Watch> {
     v
 }
 
-fn diff_watch(w: &mut Watch, f: u32, budget: &mut u32) {
-    for i in 0..w.words {
-        let v = rd32(w.base + (i as u32) * 4);
-        let old = w.snap[i];
+fn scan_roots(roots: &[Root], targets: &mut Vec<Target>, f: u32, full_warned: &mut bool) {
+    for r in roots.iter() {
+        for i in 0..r.words {
+            let slot = r.base + (i as u32) * 4;
+            let p = rd32(slot);
+            if p & 3 != 0 || p < HEAP_LO || p >= HEAP_HI {
+                continue;
+            }
+            if targets.iter().any(|t| t.ptr == p) {
+                continue;
+            }
+            let vt = rd32(p);
+            if vt & 3 != 0 || vt < IMG_LO || vt >= IMG_HI {
+                continue;
+            }
+            if targets.len() >= MAX_TARGETS {
+                if !*full_warned {
+                    *full_warned = true;
+                    error!("[SP] f={} target list full ({})", f, MAX_TARGETS);
+                }
+                return;
+            }
+            let mut snap: Vec<u32> = Vec::with_capacity(WIN_WORDS);
+            for k in 0..WIN_WORDS {
+                snap.push(rd32(p + (k as u32) * 4));
+            }
+            let mut changes: Vec<u16> = Vec::with_capacity(WIN_WORDS);
+            changes.resize(WIN_WORDS, 0);
+            let mut lines: Vec<u8> = Vec::with_capacity(WIN_WORDS);
+            lines.resize(WIN_WORDS, 0);
+            let id = targets.len() as u32;
+            error!(
+                "[SP] f={} target T{} from {}+0x{:x} -> {:#x} vtbl={:#x}",
+                f,
+                id,
+                r.name,
+                i * 4,
+                p,
+                vt
+            );
+            targets.push(Target {
+                id,
+                ptr: p,
+                snap,
+                changes,
+                lines,
+            });
+        }
+    }
+}
+
+fn diff_target(t: &mut Target, f: u32, budget: &mut u32) {
+    for i in 0..WIN_WORDS {
+        let v = rd32(t.ptr + (i as u32) * 4);
+        let old = t.snap[i];
         if v == old {
             continue;
         }
-        w.snap[i] = v;
-        w.changes[i] = w.changes[i].saturating_add(1);
-        if w.changes[i] >= NOISY_CHANGES {
-            w.lines[i] = 255;
+        t.snap[i] = v;
+        t.changes[i] = t.changes[i].saturating_add(1);
+        if t.changes[i] >= NOISY_CHANGES {
+            t.lines[i] = 255;
         }
-        if w.lines[i] >= MAX_LINES_PER_OFFSET || *budget == 0 {
+        if t.lines[i] >= MAX_LINES_PER_OFFSET || *budget == 0 {
             continue;
         }
-        w.lines[i] += 1;
+        t.lines[i] += 1;
         *budget -= 1;
         error!(
-            "[SP] f={} {}+0x{:x} {:#010x} -> {:#010x} (f32 {})",
+            "[SP] f={} T{}+0x{:x} {:#010x} -> {:#010x} (f32 {})",
             f,
-            w.name,
+            t.id,
             i * 4,
             old,
             v,
@@ -114,11 +169,13 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v4 loaded");
+        error!("[SP] v5 loaded");
         Self {
             frames: 0,
             built: false,
-            watches: Vec::new(),
+            full_warned: false,
+            roots: Vec::new(),
+            targets: Vec::new(),
         }
     }
 
@@ -128,15 +185,22 @@ impl forge::Plugin for SpiritProbe {
 
         if !self.built {
             if f >= BUILD_AT_FRAME {
-                self.watches = build_watches();
+                self.roots = build_roots();
                 self.built = true;
             }
             return;
         }
 
+        if f % SCAN_EVERY == 0 {
+            scan_roots(&self.roots, &mut self.targets, f, &mut self.full_warned);
+        }
+        if f % TICK_EVERY == 0 {
+            error!("[SP] tick f={} targets={}", f, self.targets.len());
+        }
+
         let mut budget = MAX_LINES_PER_FRAME;
-        for w in self.watches.iter_mut() {
-            diff_watch(w, f, &mut budget);
+        for t in self.targets.iter_mut() {
+            diff_target(t, f, &mut budget);
         }
     }
 }
