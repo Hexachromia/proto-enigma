@@ -1,7 +1,9 @@
 #![no_std]
 
-// Spirit probe v5: plugin pelacak. Tidak mengubah apa pun di game, hanya mencatat ke log.
+// Spirit probe v6: plugin pelacak. Tidak mengubah apa pun di game, hanya mencatat ke log.
 // Aman: tidak memanggil fungsi game dan tidak ada panggilan virtual. Hanya membaca memori.
+// Versi 6: pointer yang sudah ada saat game baru jalan (tabel statis) diabaikan; hanya objek
+// BARU (mis. hunter yang muncul saat quest mulai) yang dipantau, dan dibuang saat dilepas.
 // Cara kerja: cari pointer di dalam singleton yang menunjuk ke sesuatu yang mirip objek game
 // (kata pertamanya adalah alamat vtable di dalam program utama), lalu pantau isi objek itu.
 // Spirit Gauge diduga ada di objek hunter, bukan di singleton.
@@ -18,8 +20,8 @@ const BUILD_AT_FRAME: u32 = 120;
 const MAX_BYTES: usize = 0xA000;
 const SCAN_EVERY: u32 = 30;
 const TICK_EVERY: u32 = 300;
-const MAX_TARGETS: usize = 64;
-const WIN_WORDS: usize = 0x200; // 0x800 byte per objek
+const MAX_TARGETS: usize = 40;
+const WIN_WORDS: usize = 0x400; // 0x1000 byte per objek
 const NOISY_CHANGES: u16 = 40;
 const MAX_LINES_PER_OFFSET: u8 = 8;
 const MAX_LINES_PER_FRAME: u32 = 40;
@@ -48,6 +50,7 @@ struct Root {
 struct Target {
     id: u32,
     ptr: u32,
+    slot: u32,
     snap: Vec<u32>,
     changes: Vec<u16>,
     lines: Vec<u8>,
@@ -59,6 +62,9 @@ struct SpiritProbe {
     full_warned: bool,
     roots: Vec<Root>,
     targets: Vec<Target>,
+    baseline: Vec<u32>,
+    baseline_done: bool,
+    next_id: u32,
 }
 
 fn rd32(addr: u32) -> u32 {
@@ -84,7 +90,18 @@ fn build_roots() -> Vec<Root> {
     v
 }
 
-fn scan_roots(roots: &[Root], targets: &mut Vec<Target>, f: u32, full_warned: &mut bool) {
+fn scan_roots(
+    roots: &[Root],
+    targets: &mut Vec<Target>,
+    baseline: &mut Vec<u32>,
+    baseline_done: &mut bool,
+    next_id: &mut u32,
+    f: u32,
+    full_warned: &mut bool,
+) {
+    // Buang target yang objeknya sudah dilepas (slot sumbernya tidak lagi menunjuk ke sana).
+    targets.retain(|t| rd32(t.slot) == t.ptr);
+
     for r in roots.iter() {
         for i in 0..r.words {
             let slot = r.base + (i as u32) * 4;
@@ -92,7 +109,14 @@ fn scan_roots(roots: &[Root], targets: &mut Vec<Target>, f: u32, full_warned: &m
             if p & 3 != 0 || p < HEAP_LO || p >= HEAP_HI {
                 continue;
             }
-            if targets.iter().any(|t| t.ptr == p) {
+            if !*baseline_done {
+                // Scan pertama: catat semua pointer yang sudah ada (tabel statis), jangan dipantau.
+                if !baseline.contains(&p) {
+                    baseline.push(p);
+                }
+                continue;
+            }
+            if baseline.contains(&p) || targets.iter().any(|t| t.ptr == p) {
                 continue;
             }
             let vt = rd32(p);
@@ -104,7 +128,7 @@ fn scan_roots(roots: &[Root], targets: &mut Vec<Target>, f: u32, full_warned: &m
                     *full_warned = true;
                     error!("[SP] f={} target list full ({})", f, MAX_TARGETS);
                 }
-                return;
+                continue;
             }
             let mut snap: Vec<u32> = Vec::with_capacity(WIN_WORDS);
             for k in 0..WIN_WORDS {
@@ -114,7 +138,8 @@ fn scan_roots(roots: &[Root], targets: &mut Vec<Target>, f: u32, full_warned: &m
             changes.resize(WIN_WORDS, 0);
             let mut lines: Vec<u8> = Vec::with_capacity(WIN_WORDS);
             lines.resize(WIN_WORDS, 0);
-            let id = targets.len() as u32;
+            let id = *next_id;
+            *next_id += 1;
             error!(
                 "[SP] f={} target T{} from {}+0x{:x} -> {:#x} vtbl={:#x}",
                 f,
@@ -127,12 +152,14 @@ fn scan_roots(roots: &[Root], targets: &mut Vec<Target>, f: u32, full_warned: &m
             targets.push(Target {
                 id,
                 ptr: p,
+                slot,
                 snap,
                 changes,
                 lines,
             });
         }
     }
+    *baseline_done = true;
 }
 
 fn diff_target(t: &mut Target, f: u32, budget: &mut u32) {
@@ -169,13 +196,16 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v5 loaded");
+        error!("[SP] v6 loaded");
         Self {
             frames: 0,
             built: false,
             full_warned: false,
             roots: Vec::new(),
             targets: Vec::new(),
+            baseline: Vec::new(),
+            baseline_done: false,
+            next_id: 0,
         }
     }
 
@@ -192,10 +222,23 @@ impl forge::Plugin for SpiritProbe {
         }
 
         if f % SCAN_EVERY == 0 {
-            scan_roots(&self.roots, &mut self.targets, f, &mut self.full_warned);
+            scan_roots(
+                &self.roots,
+                &mut self.targets,
+                &mut self.baseline,
+                &mut self.baseline_done,
+                &mut self.next_id,
+                f,
+                &mut self.full_warned,
+            );
         }
         if f % TICK_EVERY == 0 {
-            error!("[SP] tick f={} targets={}", f, self.targets.len());
+            error!(
+                "[SP] tick f={} targets={} baseline={}",
+                f,
+                self.targets.len(),
+                self.baseline.len()
+            );
         }
 
         let mut budget = MAX_LINES_PER_FRAME;
