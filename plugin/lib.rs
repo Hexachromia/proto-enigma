@@ -1,6 +1,6 @@
 #![no_std]
 
-// Spirit probe v12 (v11 + pemantauan objek efek hasil spawn): TES MEMUNCULKAN EFEK. Plugin ini MEMANGGIL fungsi pembuat efek milik game
+// Spirit probe v13 (memunculkan banyak layer sekaligus, per gelombang): TES MEMUNCULKAN EFEK. Plugin ini MEMANGGIL fungsi pembuat efek milik game
 // (meniru cara plugin Monado) untuk memunculkan layer efek bawaan Long Sword (PEL w07_000, layer 100
 // lalu 101) milik hunter. Hanya dipanggil beberapa kali, dan tiap langkah dicatat ke log.
 // Tujuan: mengintip "kolam efek" milik manajer efek global game (objek di GLOBAL_A):
@@ -33,8 +33,8 @@ const FN_PARAM_DROP: u32 = 0x0004_0b50; // bereskan struktur parameter
 const FN_OWNER_INFO: u32 = 0x0006_be88; // (hunter) -> nilai untuk params+0xd0
 const OWNER_OFF: u32 = 0xfd0; // pemilik efek = hunter + 0xfd0
 const SPAWN_FIRST_FRAME: u32 = 300; // frame setelah hunter muncul
-const SPAWN_GAP: u32 = 300;
-const MAX_SPAWNS: u32 = 6;
+const MAX_BURSTS: u32 = 9;
+const BURST_GAP: u32 = 480;
 
 const BUILD_AT_FRAME: u32 = 120;
 const SCAN_EVERY: u32 = 5;
@@ -166,6 +166,28 @@ fn dump_obj(f: u32, obj: u32) {
     }
 }
 
+fn spawn_layer(base: u32, entry: u32, hunter: u32, kind: u32, layer: u32) -> u32 {
+    let mut p = Params([0u32; 0x100]);
+    let pp = p.0.as_mut_ptr();
+    let init: ParamFn = unsafe { core::mem::transmute((base + FN_PARAM_INIT) as usize) };
+    let drop_fn: ParamFn = unsafe { core::mem::transmute((base + FN_PARAM_DROP) as usize) };
+    let owner_info: OwnerFn = unsafe { core::mem::transmute((base + FN_OWNER_INFO) as usize) };
+    let spawn: SpawnFn = unsafe { core::mem::transmute((base + FN_SPAWN) as usize) };
+    init(pp);
+    p.0[2] = kind; // params+8
+    unsafe { core::ptr::write((pp as *mut u8).add(0xc), 0u8) };
+    p.0[7] |= 2; // params+0x1c
+    p.0[0x34] = owner_info(hunter); // params+0xd0
+    let obj = spawn(entry, kind, layer, pp, 0);
+    if looks_like_object(obj) {
+        let vt = rd32(obj);
+        let vf: VFn = unsafe { core::mem::transmute(rd32(vt + 0xd4) as usize) };
+        vf(obj, 0x10);
+    }
+    drop_fn(pp);
+    obj
+}
+
 fn find_group(res: u32, layer: u32) -> Option<u32> {
     for g in 0..5u32 {
         if group_ids(res, g).contains(&layer) {
@@ -180,7 +202,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v12 loaded");
+        error!("[SP] v13 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
@@ -307,79 +329,66 @@ impl forge::Plugin for SpiritProbe {
             self.seen = cur;
         }
 
-        // TES MEMUNCULKAN EFEK: layer 100 lalu 101 dari PEL w07_000, tiap SPAWN_GAP frame.
-        if self.hunter != 0
-            && self.pel_idx != u32::MAX
-            && self.spawns < MAX_SPAWNS
-            && f - self.hunter_since >= SPAWN_FIRST_FRAME + self.spawns * SPAWN_GAP
-            && (f - self.hunter_since - SPAWN_FIRST_FRAME) % SPAWN_GAP == 0
-        {
-            let layer = 100 + (self.spawns % 2);
-            self.spawns += 1;
-            let kind = match find_group(self.pel_res, layer) {
-                Some(g) => g,
-                None => {
-                    error!("[SP] f={} layer {} not found in any group", f, layer);
-                    return;
+        // TES MEMUNCULKAN EFEK dalam gelombang (tiap BURST_GAP frame):
+        //   gelombang A: layer 0..27   gelombang B: layer 100..108 dan 530   gelombang C: layer 510,511,515,520
+        if self.hunter != 0 && self.pel_idx != u32::MAX && self.spawns < MAX_BURSTS {
+            let t = f - self.hunter_since;
+            if t >= SPAWN_FIRST_FRAME && (t - SPAWN_FIRST_FRAME) % BURST_GAP == 0 {
+                let burst = self.spawns % 3;
+                self.spawns += 1;
+                let entries = rd32(sl + 0x64);
+                let entry = entries + self.pel_idx * 8;
+                if !in_heap(entries)
+                    || rd32(entry + 4) != self.pel_idx
+                    || rd32(rd32(sl + PEL_ARR) + self.pel_idx * 4) != self.pel_res
+                {
+                    error!("[SP] f={} burst skipped: entry check failed", f);
+                } else {
+                    let name = match burst {
+                        0 => "A(0-27)",
+                        1 => "B(100-108,530)",
+                        _ => "C(510,511,515,520)",
+                    };
+                    error!("[SP] f={} BURST {} number={}", f, name, self.spawns);
+                    let mut ok = 0u32;
+                    let mut bad = 0u32;
+                    for k in 0..28u32 {
+                        let layer = match burst {
+                            0 => k,
+                            1 => {
+                                if k < 9 {
+                                    100 + k
+                                } else if k == 9 {
+                                    530
+                                } else {
+                                    continue;
+                                }
+                            }
+                            _ => {
+                                if k < 4 {
+                                    [510u32, 511, 515, 520][k as usize]
+                                } else {
+                                    continue;
+                                }
+                            }
+                        };
+                        let kind = match find_group(self.pel_res, layer) {
+                            Some(g) => g,
+                            None => {
+                                bad += 1;
+                                continue;
+                            }
+                        };
+                        let obj = spawn_layer(base, entry, self.hunter, kind, layer);
+                        if obj != 0 {
+                            ok += 1;
+                        } else {
+                            bad += 1;
+                            error!("[SP] f={} layer {} spawn returned null", f, layer);
+                        }
+                    }
+                    error!("[SP] f={} burst done ok={} failed={}", f, ok, bad);
                 }
-            };
-            let entries = rd32(sl + 0x64);
-            let entry = entries + self.pel_idx * 8;
-            if !in_heap(entries)
-                || rd32(entry + 4) != self.pel_idx
-                || rd32(rd32(sl + PEL_ARR) + self.pel_idx * 4) != self.pel_res
-            {
-                error!("[SP] f={} spawn skipped: entry check failed (entries={:#x} idx={})", f, entries, self.pel_idx);
-            } else {
-                error!("[SP] f={} spawn layer={} group={} entry={:#x}", f, layer, kind, entry);
-                let mut p = Params([0u32; 0x100]);
-                let pp = p.0.as_mut_ptr();
-                let init: ParamFn = unsafe { core::mem::transmute((base + FN_PARAM_INIT) as usize) };
-                let drop_fn: ParamFn = unsafe { core::mem::transmute((base + FN_PARAM_DROP) as usize) };
-                let owner_info: OwnerFn = unsafe { core::mem::transmute((base + FN_OWNER_INFO) as usize) };
-                let spawn: SpawnFn = unsafe { core::mem::transmute((base + FN_SPAWN) as usize) };
-                init(pp);
-                p.0[2] = kind; // params+8
-                unsafe { core::ptr::write((pp as *mut u8).add(0xc), 0u8) };
-                p.0[7] |= 2; // params+0x1c
-                p.0[0x34] = owner_info(self.hunter); // params+0xd0
-                let obj = spawn(entry, kind, layer, pp, 0);
-                error!("[SP] f={} spawn returned obj={:#x}", f, obj);
-                if looks_like_object(obj) {
-                    let vt = rd32(obj);
-                    let vf: VFn = unsafe { core::mem::transmute(rd32(vt + 0xd4) as usize) };
-                    vf(obj, 0x10);
-                    error!("[SP] f={} spawn finished layer={} obj={:#x}", f, layer, obj);
-                    self.watch_obj = obj;
-                    self.watch_start = f;
-                }
-                drop_fn(pp);
-            }
-        }
-
-        // Pantau objek efek hasil spawn: apakah masuk kolam, apa statusnya, siapa pemiliknya.
-        if self.watch_obj != 0 {
-            let d = f - self.watch_start;
-            let o = self.watch_obj;
-            if d <= 150 && (d % 10 == 0 || d == 1) {
-                error!(
-                    "[SP] f={} watch d={} obj={:#x} vt={:#x} st={} t34={:#x} owner={:#x} layer={} inpool={}",
-                    f,
-                    d,
-                    o,
-                    rd32(o),
-                    rd8(o + 0x30),
-                    rd32(o + 0x34),
-                    rd32(o + 0x140),
-                    rd32(o + 0x1b4),
-                    in_pool(sl, o)
-                );
-            }
-            if (d == 0 || d == 5) && self.spawns <= 2 {
-                dump_obj(f, o);
-            }
-            if d > 150 {
-                self.watch_obj = 0;
             }
         }
 
