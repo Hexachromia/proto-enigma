@@ -1,129 +1,87 @@
 #![no_std]
 
-// Spirit probe v8: plugin pelacak. Tidak mengubah apa pun di game, hanya mencatat ke log.
+// Spirit probe v9: plugin pelacak. Tidak mengubah apa pun di game, hanya mencatat ke log.
 // Aman: tidak memanggil fungsi game dan tidak ada panggilan virtual. Hanya membaca memori.
-// Tambahan v8: mencatat dua variabel global game yang dipakai plugin Monado untuk menemukan
-// objek senjata (offset 0x18509e8 dan 0x188a0d4 dari text_addr), beserta vtable objeknya.
-// Fokus: objek hunter (alamatnya ada di sPlayer+0x1c, vtable 0x194cf64 di build ini) dan objek-objek
-// yang ditunjuk olehnya (senjata, dsb). Spirit Gauge diduga ada di salah satunya.
+// Tujuan: mengintip "kolam efek" milik manajer efek global game (objek di GLOBAL_A):
+//   - daftar PEL yang terdaftar (kita cari yang namanya memuat w07),
+//   - setiap efek hidup baru: nomor layer, pemilik, tipe.
+// Dari situ kita tahu efek Long Sword (mis. Spirit Slash) dipasang ke objek apa dan dengan layer berapa.
 // Baris log memakai error! supaya tetap tampil walau level log Forge diset "error".
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use forge::log::prelude::*;
 use forge::mt::object::MtObject;
 use forge::singleton::SingletonManager;
 
-const BUILD_AT_FRAME: u32 = 120;
-const SCAN_EVERY: u32 = 30;
-const TICK_EVERY: u32 = 300;
-const MAX_TARGETS: usize = 24;
-const WIN_WORDS: usize = 0x400; // 0x1000 byte per objek
-const CHILD_SCAN_WORDS: usize = 0x400;
-const NOISY_CHANGES: u16 = 120;
-const MAX_LINES_PER_OFFSET: u8 = 24;
-const MAX_LINES_PER_FRAME: u32 = 40;
+const GLOBAL_A: u32 = 0x0185_09e8; // pointer ke manajer efek (offset dari text_addr)
+const MGR_VT: u32 = 0x0173_1534; // vtable manajer efek (offset dari text_addr)
+const EFFECT_VT: u32 = 0x0173_1578; // vtable objek efek (offset dari text_addr)
 
-// Rentang alamat heap dan rentang program utama (tempat vtable berada).
+const POOL_BITS: u32 = 0x88; // 5 kata bitmask
+const POOL_ARR: u32 = 0x2f0; // larik 0x90 pointer efek
+const PEL_COUNT: u32 = 0x5c;
+const PEL_ARR: u32 = 0x60;
+
+const BUILD_AT_FRAME: u32 = 120;
+const SCAN_EVERY: u32 = 5;
+const PEL_EVERY: u32 = 300;
+const TICK_EVERY: u32 = 600;
+const MAX_LINES_PER_SCAN: u32 = 24;
+
 const HEAP_LO: u32 = 0x0800_0000;
 const HEAP_HI: u32 = 0x1e00_0000;
 const IMG_LO: u32 = 0x0020_0000;
 const IMG_HI: u32 = 0x0240_0000;
 
-const GLOBAL_A: u32 = 0x0185_09e8;
-const GLOBAL_B: u32 = 0x0188_a0d4;
-const HUNTER_SLOT: u32 = 0x1c; // sPlayer+0x1c
-const HUNTER_VTBL: u32 = 0x0194_cf64;
-
-struct Target {
-    id: u32,
-    ptr: u32,
-    snap: Vec<u32>,
-    changes: Vec<u16>,
-    lines: Vec<u8>,
-}
-
 struct SpiritProbe {
     frames: u32,
     player_base: u32,
     hunter: u32,
-    hunter_since: u32,
-    next_id: u32,
-    ga: u32,
-    gb: u32,
-    targets: Vec<Target>,
+    seen: Vec<u32>,
+    pel_logged: Vec<u32>,
+    pel_total_logged: bool,
 }
 
 fn rd32(addr: u32) -> u32 {
     unsafe { core::ptr::read_unaligned(addr as *const u32) }
 }
 
+fn rd8(addr: u32) -> u8 {
+    unsafe { core::ptr::read_unaligned(addr as *const u8) }
+}
+
+fn in_heap(p: u32) -> bool {
+    p & 3 == 0 && p >= HEAP_LO && p < HEAP_HI
+}
+
 fn looks_like_object(p: u32) -> bool {
-    if p & 3 != 0 || p < HEAP_LO || p >= HEAP_HI {
+    if !in_heap(p) {
         return false;
     }
     let vt = rd32(p);
     vt & 3 == 0 && vt >= IMG_LO && vt < IMG_HI
 }
 
-fn add_target(targets: &mut Vec<Target>, next_id: &mut u32, p: u32, why: &str, f: u32) {
-    if targets.len() >= MAX_TARGETS || targets.iter().any(|t| t.ptr == p) {
-        return;
+// Nama resource ada di res+8 (teks 64 byte). Kembalikan None bila bukan teks yang masuk akal.
+fn read_name(res: u32) -> Option<String> {
+    let mut s = String::new();
+    for i in 0..64u32 {
+        let c = rd8(res + 8 + i);
+        if c == 0 {
+            break;
+        }
+        if c < 0x20 || c > 0x7e {
+            return None;
+        }
+        s.push(c as char);
     }
-    let mut snap: Vec<u32> = Vec::with_capacity(WIN_WORDS);
-    for k in 0..WIN_WORDS {
-        snap.push(rd32(p + (k as u32) * 4));
-    }
-    let mut changes: Vec<u16> = Vec::with_capacity(WIN_WORDS);
-    changes.resize(WIN_WORDS, 0);
-    let mut lines: Vec<u8> = Vec::with_capacity(WIN_WORDS);
-    lines.resize(WIN_WORDS, 0);
-    let id = *next_id;
-    *next_id += 1;
-    error!(
-        "[SP] f={} target T{} {} -> {:#x} vtbl={:#x}",
-        f,
-        id,
-        why,
-        p,
-        rd32(p)
-    );
-    targets.push(Target {
-        id,
-        ptr: p,
-        snap,
-        changes,
-        lines,
-    });
-}
-
-fn diff_target(t: &mut Target, f: u32, budget: &mut u32) {
-    for i in 0..WIN_WORDS {
-        let v = rd32(t.ptr + (i as u32) * 4);
-        let old = t.snap[i];
-        if v == old {
-            continue;
-        }
-        t.snap[i] = v;
-        t.changes[i] = t.changes[i].saturating_add(1);
-        if t.changes[i] >= NOISY_CHANGES {
-            t.lines[i] = 255;
-        }
-        if t.lines[i] >= MAX_LINES_PER_OFFSET || *budget == 0 {
-            continue;
-        }
-        t.lines[i] += 1;
-        *budget -= 1;
-        error!(
-            "[SP] f={} T{}+0x{:x} {:#010x} -> {:#010x} (f32 {})",
-            f,
-            t.id,
-            i * 4,
-            old,
-            v,
-            f32::from_bits(v)
-        );
+    if s.len() < 3 {
+        None
+    } else {
+        Some(s)
     }
 }
 
@@ -132,16 +90,14 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v8 loaded");
+        error!("[SP] v9 loaded");
         Self {
             frames: 0,
             player_base: 0,
             hunter: 0,
-            hunter_since: 0,
-            next_id: 0,
-            ga: 0,
-            gb: 0,
-            targets: Vec::new(),
+            seen: Vec::new(),
+            pel_logged: Vec::new(),
+            pel_total_logged: false,
         }
     }
 
@@ -159,64 +115,94 @@ impl forge::Plugin for SpiritProbe {
             return;
         }
 
-        if f % SCAN_EVERY == 0 {
-            let p = rd32(self.player_base + HUNTER_SLOT);
-            if p != self.hunter {
-                if self.hunter != 0 {
-                    error!("[SP] f={} hunter gone/changed ({:#x} -> {:#x})", f, self.hunter, p);
-                }
-                self.targets.clear();
-                self.hunter = 0;
-                if p & 3 == 0 && p >= HEAP_LO && p < HEAP_HI && rd32(p) == HUNTER_VTBL {
-                    self.hunter = p;
-                    self.hunter_since = f;
-                    add_target(&mut self.targets, &mut self.next_id, p, "HUNTER sPlayer+0x1c", f);
-                }
+        let base = forge::mem::text_addr();
+
+        // Pantau hunter supaya bisa dibandingkan dengan pemilik efek.
+        if f % 30 == 0 {
+            let p = rd32(self.player_base + 0x1c);
+            let h = if looks_like_object(p) && rd32(p) == 0x0194_cf64 { p } else { 0 };
+            if h != self.hunter {
+                self.hunter = h;
+                error!("[SP] f={} hunter={:#x}", f, h);
             }
-            // Objek turunan (senjata dsb) dibuat beberapa frame setelah hunter muncul:
-            // cari terus selama 10 detik pertama.
-            if self.hunter != 0 && f - self.hunter_since <= 600 {
-                for k in 0..CHILD_SCAN_WORDS {
-                    let c = rd32(self.hunter + (k as u32) * 4);
-                    if looks_like_object(c) {
-                        add_target(
-                            &mut self.targets,
-                            &mut self.next_id,
-                            c,
-                            "child of hunter",
-                            f,
-                        );
+        }
+
+        let sl = rd32(base + GLOBAL_A);
+        if !looks_like_object(sl) || rd32(sl) != base + MGR_VT {
+            if f % TICK_EVERY == 0 {
+                error!("[SP] tick f={} manager not ready (sl={:#x})", f, sl);
+            }
+            return;
+        }
+
+        // Daftar PEL terdaftar: catat yang namanya memuat "w07".
+        if f % PEL_EVERY == 0 {
+            let cnt = rd32(sl + PEL_COUNT);
+            let arr = rd32(sl + PEL_ARR);
+            if cnt > 0 && cnt < 4096 && in_heap(arr) {
+                if !self.pel_total_logged {
+                    self.pel_total_logged = true;
+                    error!("[SP] f={} pel count={} arr={:#x} entries at {:#x}", f, cnt, arr, rd32(sl + 0x64));
+                }
+                for i in 0..cnt {
+                    let res = rd32(arr + i * 4);
+                    if !looks_like_object(res) || self.pel_logged.contains(&res) {
+                        continue;
+                    }
+                    if let Some(name) = read_name(res) {
+                        if name.contains("w07") || name.contains("monado") {
+                            self.pel_logged.push(res);
+                            error!("[SP] f={} pel idx={} res={:#x} name={}", f, i, res, name);
+                        }
                     }
                 }
             }
         }
-        if f % 10 == 0 {
-            let base = forge::mem::text_addr();
-            let a = rd32(base + GLOBAL_A);
-            let b = rd32(base + GLOBAL_B);
-            if a != self.ga || b != self.gb {
-                self.ga = a;
-                self.gb = b;
-                let va = if looks_like_object(a) { rd32(a) } else { 0 };
-                let vb = if looks_like_object(b) { rd32(b) } else { 0 };
-                error!(
-                    "[SP] f={} globalA={:#x} vtbl={:#x} globalB={:#x} vtbl={:#x} hunter={:#x}",
-                    f, a, va, b, vb, self.hunter
-                );
+
+        // Kolam efek hidup: catat efek baru.
+        if f % SCAN_EVERY == 0 {
+            let mut cur: Vec<u32> = Vec::new();
+            let mut lines = 0u32;
+            for w in 0..5u32 {
+                let bits = rd32(sl + POOL_BITS + w * 4);
+                for b in 0..32u32 {
+                    if (bits >> b) & 1 == 0 {
+                        continue;
+                    }
+                    let idx = w * 32 + b;
+                    if idx >= 0x90 {
+                        continue;
+                    }
+                    let obj = rd32(sl + POOL_ARR + idx * 4);
+                    if !looks_like_object(obj) || rd32(obj) != base + EFFECT_VT {
+                        continue;
+                    }
+                    cur.push(obj);
+                    if self.seen.contains(&obj) || lines >= MAX_LINES_PER_SCAN {
+                        continue;
+                    }
+                    lines += 1;
+                    let owner = rd32(obj + 0x140);
+                    let ovt = if looks_like_object(owner) { rd32(owner) } else { 0 };
+                    error!(
+                        "[SP] f={} effect idx={} obj={:#x} layer={} owner={:#x} ownervtbl={:#x} t34={:#x} st={} hunter={:#x}",
+                        f,
+                        idx,
+                        obj,
+                        rd32(obj + 0x1b4),
+                        owner,
+                        ovt,
+                        rd32(obj + 0x34),
+                        rd8(obj + 0x30),
+                        self.hunter
+                    );
+                }
             }
-        }
-        if f % TICK_EVERY == 0 {
-            error!(
-                "[SP] tick f={} hunter={:#x} targets={}",
-                f,
-                self.hunter,
-                self.targets.len()
-            );
+            self.seen = cur;
         }
 
-        let mut budget = MAX_LINES_PER_FRAME;
-        for t in self.targets.iter_mut() {
-            diff_target(t, f, &mut budget);
+        if f % TICK_EVERY == 0 {
+            error!("[SP] tick f={} live={} hunter={:#x}", f, self.seen.len(), self.hunter);
         }
     }
 }
