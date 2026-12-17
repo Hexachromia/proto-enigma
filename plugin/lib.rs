@@ -1,6 +1,6 @@
 #![no_std]
 
-// Spirit probe v13 (memunculkan banyak layer sekaligus, per gelombang): TES MEMUNCULKAN EFEK. Plugin ini MEMANGGIL fungsi pembuat efek milik game
+// Spirit probe v14 (layer dibaca dari file teks sp_layers.txt): TES MEMUNCULKAN EFEK. Plugin ini MEMANGGIL fungsi pembuat efek milik game
 // (meniru cara plugin Monado) untuk memunculkan layer efek bawaan Long Sword (PEL w07_000, layer 100
 // lalu 101) milik hunter. Hanya dipanggil beberapa kali, dan tiap langkah dicatat ke log.
 // Tujuan: mengintip "kolam efek" milik manajer efek global game (objek di GLOBAL_A):
@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use forge::log::prelude::*;
@@ -33,8 +34,9 @@ const FN_PARAM_DROP: u32 = 0x0004_0b50; // bereskan struktur parameter
 const FN_OWNER_INFO: u32 = 0x0006_be88; // (hunter) -> nilai untuk params+0xd0
 const OWNER_OFF: u32 = 0xfd0; // pemilik efek = hunter + 0xfd0
 const SPAWN_FIRST_FRAME: u32 = 300; // frame setelah hunter muncul
-const MAX_BURSTS: u32 = 9;
-const BURST_GAP: u32 = 480;
+const CFG_EVERY: u32 = 120;
+const SPAWN_GAP: u32 = 480;
+const LIFE_MAX: u32 = 1800;
 
 const BUILD_AT_FRAME: u32 = 120;
 const SCAN_EVERY: u32 = 5;
@@ -60,6 +62,12 @@ struct SpiritProbe {
     watch_start: u32,
     hunter_since: u32,
     spawns: u32,
+    cfg_path: Option<String>,
+    cfg_tried: bool,
+    cfg_text: String,
+    layers: Vec<u32>,
+    last_spawn: u32,
+    life: Vec<(u32, u32, u32)>,
     pel_idx: u32,
     pel_res: u32,
     frames: u32,
@@ -197,17 +205,49 @@ fn find_group(res: u32, layer: u32) -> Option<u32> {
     None
 }
 
+fn parse_layers(txt: &str) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    let mut cur: Option<u32> = None;
+    for c in txt.chars().chain(core::iter::once(' ')) {
+        if let Some(d) = c.to_digit(10) {
+            cur = Some(cur.unwrap_or(0).saturating_mul(10).saturating_add(d));
+        } else {
+            if let Some(n) = cur.take() {
+                if n < 4096 && !v.contains(&n) && v.len() < 64 {
+                    v.push(n);
+                }
+            }
+        }
+    }
+    v
+}
+
+fn read_cfg(path: &str) -> Option<String> {
+    let b = forge::fs::read(path)?;
+    let mut s = String::new();
+    for &c in b.iter().take(2048) {
+        s.push(if c < 0x80 { c as char } else { ' ' });
+    }
+    Some(s)
+}
+
 #[forge::plugin]
 impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v13 loaded");
+        error!("[SP] v14 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
             hunter_since: 0,
             spawns: 0,
+            cfg_path: None,
+            cfg_tried: false,
+            cfg_text: String::new(),
+            layers: Vec::new(),
+            last_spawn: 0,
+            life: Vec::new(),
             pel_idx: u32::MAX,
             pel_res: 0,
             frames: 0,
@@ -235,14 +275,13 @@ impl forge::Plugin for SpiritProbe {
 
         let base = forge::mem::text_addr();
 
-        // Pantau hunter supaya bisa dibandingkan dengan pemilik efek.
         if f % 30 == 0 {
             let p = rd32(self.player_base + 0x1c);
             let h = if looks_like_object(p) && rd32(p) == 0x0194_cf64 { p } else { 0 };
             if h != self.hunter {
                 self.hunter = h;
                 self.hunter_since = f;
-                self.spawns = 0;
+                self.last_spawn = 0;
                 error!("[SP] f={} hunter={:#x}", f, h);
             }
         }
@@ -255,15 +294,46 @@ impl forge::Plugin for SpiritProbe {
             return;
         }
 
-        // Daftar PEL terdaftar: catat yang namanya memuat "w07".
+        // Baca file konfigurasi (daftar layer) tiap CFG_EVERY frame.
+        if f % CFG_EVERY == 0 {
+            if self.cfg_path.is_none() && !self.cfg_tried {
+                self.cfg_tried = true;
+                let mp = forge::fs::romfs::mount_point();
+                let cands = [
+                    format!("{}:/nativeNX/plugins/sp_layers.txt", mp),
+                    format!("{}:/nativeNX/sp_layers.txt", mp),
+                    format!("{}:/sp_layers.txt", mp),
+                    String::from("sp_layers.txt"),
+                ];
+                for c in cands.iter() {
+                    let ex = forge::fs::file_exists(c);
+                    error!("[SP] cfg try {} exists={}", c, ex);
+                    if ex && self.cfg_path.is_none() {
+                        self.cfg_path = Some(c.clone());
+                    }
+                }
+                if self.cfg_path.is_none() {
+                    error!("[SP] cfg file not found; will retry every 60 s");
+                }
+            } else if self.cfg_path.is_none() && f % (CFG_EVERY * 30) == 0 {
+                self.cfg_tried = false;
+            }
+            if let Some(p) = self.cfg_path.clone() {
+                if let Some(t) = read_cfg(&p) {
+                    if t != self.cfg_text {
+                        self.cfg_text = t;
+                        self.layers = parse_layers(&self.cfg_text);
+                        self.last_spawn = 0;
+                        error!("[SP] f={} cfg changed, layers={:?}", f, self.layers);
+                    }
+                }
+            }
+        }
+
         if f % PEL_EVERY == 0 {
             let cnt = rd32(sl + PEL_COUNT);
             let arr = rd32(sl + PEL_ARR);
             if cnt > 0 && cnt < 4096 && in_heap(arr) {
-                if !self.pel_total_logged {
-                    self.pel_total_logged = true;
-                    error!("[SP] f={} pel count={} arr={:#x} entries at {:#x}", f, cnt, arr, rd32(sl + 0x64));
-                }
                 for i in 0..cnt {
                     let res = rd32(arr + i * 4);
                     if !looks_like_object(res) || self.pel_logged.contains(&res) {
@@ -273,10 +343,6 @@ impl forge::Plugin for SpiritProbe {
                         if name == "effect\\pel\\pl\\w07_000" {
                             self.pel_idx = i;
                             self.pel_res = res;
-                            for g in 0..5u32 {
-                                let ids = group_ids(res, g);
-                                error!("[SP] pel w07_000 group {} layers={:?}", g, ids);
-                            }
                         }
                         if name.contains("w07") || name.contains("monado") {
                             self.pel_logged.push(res);
@@ -287,7 +353,7 @@ impl forge::Plugin for SpiritProbe {
             }
         }
 
-        // Kolam efek hidup: catat efek baru.
+        // Efek hidup baru (hanya yang BUKAN dari kita; efek buatan kita dicatat terpisah).
         if f % SCAN_EVERY == 0 {
             let mut cur: Vec<u32> = Vec::new();
             let mut lines = 0u32;
@@ -309,91 +375,77 @@ impl forge::Plugin for SpiritProbe {
                     if self.seen.contains(&obj) || lines >= MAX_LINES_PER_SCAN {
                         continue;
                     }
+                    if self.life.iter().any(|e| e.1 == obj) {
+                        continue;
+                    }
                     lines += 1;
-                    let owner = rd32(obj + 0x140);
-                    let ovt = if looks_like_object(owner) { rd32(owner) } else { 0 };
                     error!(
-                        "[SP] f={} effect idx={} obj={:#x} layer={} owner={:#x} ownervtbl={:#x} t34={:#x} st={} hunter={:#x}",
+                        "[SP] f={} game effect layer={} pel={:#x} st={}",
                         f,
-                        idx,
-                        obj,
                         rd32(obj + 0x1b4),
-                        owner,
-                        ovt,
                         rd32(obj + 0x34),
-                        rd8(obj + 0x30),
-                        self.hunter
+                        rd8(obj + 0x30)
                     );
                 }
             }
             self.seen = cur;
         }
 
-        // TES MEMUNCULKAN EFEK dalam gelombang (tiap BURST_GAP frame):
-        //   gelombang A: layer 0..27   gelombang B: layer 100..108 dan 530   gelombang C: layer 510,511,515,520
-        if self.hunter != 0 && self.pel_idx != u32::MAX && self.spawns < MAX_BURSTS {
+        // Umur efek buatan kita.
+        if f % 15 == 0 && !self.life.is_empty() {
+            let mut keep: Vec<(u32, u32, u32)> = Vec::new();
+            for e in self.life.iter() {
+                let (layer, obj, start) = *e;
+                let alive = looks_like_object(obj) && rd32(obj) == base + EFFECT_VT && rd8(obj + 0x30) == 1 && rd32(obj + 0x34) == self.pel_res;
+                if !alive {
+                    error!("[SP] f={} life layer={} ended after {} frames", f, layer, f - start);
+                } else if f - start >= LIFE_MAX {
+                    error!("[SP] f={} life layer={} STILL ALIVE after {} frames", f, layer, f - start);
+                } else {
+                    keep.push(*e);
+                }
+            }
+            self.life = keep;
+        }
+
+        // Munculkan layer dari file tiap SPAWN_GAP frame.
+        if self.hunter != 0 && self.pel_idx != u32::MAX && !self.layers.is_empty() {
             let t = f - self.hunter_since;
-            if t >= SPAWN_FIRST_FRAME && (t - SPAWN_FIRST_FRAME) % BURST_GAP == 0 {
-                let burst = self.spawns % 3;
-                self.spawns += 1;
+            if t >= SPAWN_FIRST_FRAME && (self.last_spawn == 0 || f - self.last_spawn >= SPAWN_GAP) {
+                self.last_spawn = f;
                 let entries = rd32(sl + 0x64);
                 let entry = entries + self.pel_idx * 8;
                 if !in_heap(entries)
                     || rd32(entry + 4) != self.pel_idx
                     || rd32(rd32(sl + PEL_ARR) + self.pel_idx * 4) != self.pel_res
                 {
-                    error!("[SP] f={} burst skipped: entry check failed", f);
+                    error!("[SP] f={} spawn skipped: entry check failed", f);
                 } else {
-                    let name = match burst {
-                        0 => "A(0-27)",
-                        1 => "B(100-108,530)",
-                        _ => "C(510,511,515,520)",
-                    };
-                    error!("[SP] f={} BURST {} number={}", f, name, self.spawns);
-                    let mut ok = 0u32;
-                    let mut bad = 0u32;
-                    for k in 0..28u32 {
-                        let layer = match burst {
-                            0 => k,
-                            1 => {
-                                if k < 9 {
-                                    100 + k
-                                } else if k == 9 {
-                                    530
-                                } else {
-                                    continue;
-                                }
-                            }
-                            _ => {
-                                if k < 4 {
-                                    [510u32, 511, 515, 520][k as usize]
-                                } else {
-                                    continue;
-                                }
-                            }
-                        };
+                    error!("[SP] f={} SPAWN layers={:?}", f, self.layers);
+                    let list = self.layers.clone();
+                    for layer in list {
                         let kind = match find_group(self.pel_res, layer) {
                             Some(g) => g,
                             None => {
-                                bad += 1;
+                                error!("[SP] layer {} not found in PEL", layer);
                                 continue;
                             }
                         };
                         let obj = spawn_layer(base, entry, self.hunter, kind, layer);
                         if obj != 0 {
-                            ok += 1;
+                            if self.life.len() < 96 {
+                                self.life.push((layer, obj, f));
+                            }
                         } else {
-                            bad += 1;
                             error!("[SP] f={} layer {} spawn returned null", f, layer);
                         }
                     }
-                    error!("[SP] f={} burst done ok={} failed={}", f, ok, bad);
                 }
             }
         }
 
         if f % TICK_EVERY == 0 {
-            error!("[SP] tick f={} live={} hunter={:#x}", f, self.seen.len(), self.hunter);
+            error!("[SP] tick f={} hunter={:#x} layers={:?}", f, self.hunter, self.layers);
         }
     }
 }
