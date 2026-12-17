@@ -1,6 +1,6 @@
 #![no_std]
 
-// Spirit probe v10: TES MEMUNCULKAN EFEK. Plugin ini MEMANGGIL fungsi pembuat efek milik game
+// Spirit probe v11 (v10 + pencarian grup layer): TES MEMUNCULKAN EFEK. Plugin ini MEMANGGIL fungsi pembuat efek milik game
 // (meniru cara plugin Monado) untuk memunculkan layer efek bawaan Long Sword (PEL w07_000, layer 100
 // lalu 101) milik hunter. Hanya dipanggil beberapa kali, dan tiap langkah dicatat ke log.
 // Tujuan: mengintip "kolam efek" milik manajer efek global game (objek di GLOBAL_A):
@@ -108,12 +108,41 @@ fn read_name(res: u32) -> Option<String> {
     }
 }
 
+// Layer PEL tersimpan dalam 5 grup: grup g punya jumlah di res+g*20+0x68 dan larik pointer di
+// res+g*20+0x74; id layer ada di u16 pada rec+0x50. Fungsi spawn butuh nomor grup yang benar.
+fn group_ids(res: u32, g: u32) -> Vec<u32> {
+    let mut v: Vec<u32> = Vec::new();
+    let b = res + g * 20;
+    let cnt = rd32(b + 0x68);
+    let arr = rd32(b + 0x74);
+    if cnt == 0 || cnt > 512 || !in_heap(arr) {
+        return v;
+    }
+    for i in 0..cnt {
+        let rec = rd32(arr + i * 4);
+        if !in_heap(rec) {
+            continue;
+        }
+        v.push(rd32(rec + 0x50) & 0xffff);
+    }
+    v
+}
+
+fn find_group(res: u32, layer: u32) -> Option<u32> {
+    for g in 0..5u32 {
+        if group_ids(res, g).contains(&layer) {
+            return Some(g);
+        }
+    }
+    None
+}
+
 #[forge::plugin]
 impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v10 loaded");
+        error!("[SP] v11 loaded");
         Self {
             hunter_since: 0,
             spawns: 0,
@@ -182,6 +211,10 @@ impl forge::Plugin for SpiritProbe {
                         if name == "effect\\pel\\pl\\w07_000" {
                             self.pel_idx = i;
                             self.pel_res = res;
+                            for g in 0..5u32 {
+                                let ids = group_ids(res, g);
+                                error!("[SP] pel w07_000 group {} layers={:?}", g, ids);
+                            }
                         }
                         if name.contains("w07") || name.contains("monado") {
                             self.pel_logged.push(res);
@@ -243,6 +276,13 @@ impl forge::Plugin for SpiritProbe {
         {
             let layer = 100 + (self.spawns % 2);
             self.spawns += 1;
+            let kind = match find_group(self.pel_res, layer) {
+                Some(g) => g,
+                None => {
+                    error!("[SP] f={} layer {} not found in any group", f, layer);
+                    return;
+                }
+            };
             let entries = rd32(sl + 0x64);
             let entry = entries + self.pel_idx * 8;
             if !in_heap(entries)
@@ -251,7 +291,7 @@ impl forge::Plugin for SpiritProbe {
             {
                 error!("[SP] f={} spawn skipped: entry check failed (entries={:#x} idx={})", f, entries, self.pel_idx);
             } else {
-                error!("[SP] f={} spawn layer={} entry={:#x}", f, layer, entry);
+                error!("[SP] f={} spawn layer={} group={} entry={:#x}", f, layer, kind, entry);
                 let mut p = Params([0u32; 0x100]);
                 let pp = p.0.as_mut_ptr();
                 let init: ParamFn = unsafe { core::mem::transmute((base + FN_PARAM_INIT) as usize) };
@@ -259,11 +299,11 @@ impl forge::Plugin for SpiritProbe {
                 let owner_info: OwnerFn = unsafe { core::mem::transmute((base + FN_OWNER_INFO) as usize) };
                 let spawn: SpawnFn = unsafe { core::mem::transmute((base + FN_SPAWN) as usize) };
                 init(pp);
-                p.0[2] = 2; // params+8
+                p.0[2] = kind; // params+8
                 unsafe { core::ptr::write((pp as *mut u8).add(0xc), 0u8) };
                 p.0[7] |= 2; // params+0x1c
                 p.0[0x34] = owner_info(self.hunter); // params+0xd0
-                let obj = spawn(entry, 2, layer, pp, 0);
+                let obj = spawn(entry, kind, layer, pp, 0);
                 error!("[SP] f={} spawn returned obj={:#x}", f, obj);
                 if looks_like_object(obj) {
                     let vt = rd32(obj);
