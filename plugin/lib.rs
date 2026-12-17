@@ -236,7 +236,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v14 loaded");
+        error!("[SP] v14b loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
@@ -299,18 +299,11 @@ impl forge::Plugin for SpiritProbe {
             if self.cfg_path.is_none() && !self.cfg_tried {
                 self.cfg_tried = true;
                 let mp = forge::fs::romfs::mount_point();
-                let cands = [
-                    format!("{}:/nativeNX/plugins/sp_layers.txt", mp),
-                    format!("{}:/nativeNX/sp_layers.txt", mp),
-                    format!("{}:/sp_layers.txt", mp),
-                    String::from("sp_layers.txt"),
-                ];
-                for c in cands.iter() {
-                    let ex = forge::fs::file_exists(c);
-                    error!("[SP] cfg try {} exists={}", c, ex);
-                    if ex && self.cfg_path.is_none() {
-                        self.cfg_path = Some(c.clone());
-                    }
+                let c = format!("{}:/nativeNX/plugins/sp_layers.txt", mp);
+                let ex = forge::fs::file_exists(&c);
+                error!("[SP] cfg try {} exists={}", c, ex);
+                if ex {
+                    self.cfg_path = Some(c);
                 }
                 if self.cfg_path.is_none() {
                     error!("[SP] cfg file not found; will retry every 60 s");
