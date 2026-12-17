@@ -1,6 +1,6 @@
 #![no_std]
 
-// Spirit probe v11 (v10 + pencarian grup layer): TES MEMUNCULKAN EFEK. Plugin ini MEMANGGIL fungsi pembuat efek milik game
+// Spirit probe v12 (v11 + pemantauan objek efek hasil spawn): TES MEMUNCULKAN EFEK. Plugin ini MEMANGGIL fungsi pembuat efek milik game
 // (meniru cara plugin Monado) untuk memunculkan layer efek bawaan Long Sword (PEL w07_000, layer 100
 // lalu 101) milik hunter. Hanya dipanggil beberapa kali, dan tiap langkah dicatat ke log.
 // Tujuan: mengintip "kolam efek" milik manajer efek global game (objek di GLOBAL_A):
@@ -56,6 +56,8 @@ type OwnerFn = extern "C" fn(u32) -> u32;
 type VFn = extern "C" fn(u32, u32);
 
 struct SpiritProbe {
+    watch_obj: u32,
+    watch_start: u32,
     hunter_since: u32,
     spawns: u32,
     pel_idx: u32,
@@ -128,6 +130,42 @@ fn group_ids(res: u32, g: u32) -> Vec<u32> {
     v
 }
 
+fn in_pool(sl: u32, obj: u32) -> bool {
+    for w in 0..5u32 {
+        let bits = rd32(sl + POOL_BITS + w * 4);
+        for b in 0..32u32 {
+            if (bits >> b) & 1 == 0 {
+                continue;
+            }
+            let idx = w * 32 + b;
+            if idx < 0x90 && rd32(sl + POOL_ARR + idx * 4) == obj {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn dump_obj(f: u32, obj: u32) {
+    let mut a = 0u32;
+    while a < 0x1c0 {
+        error!(
+            "[SP] f={} dump +{:#x}: {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x} {:08x}",
+            f,
+            a,
+            rd32(obj + a),
+            rd32(obj + a + 4),
+            rd32(obj + a + 8),
+            rd32(obj + a + 12),
+            rd32(obj + a + 16),
+            rd32(obj + a + 20),
+            rd32(obj + a + 24),
+            rd32(obj + a + 28)
+        );
+        a += 32;
+    }
+}
+
 fn find_group(res: u32, layer: u32) -> Option<u32> {
     for g in 0..5u32 {
         if group_ids(res, g).contains(&layer) {
@@ -142,8 +180,10 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v11 loaded");
+        error!("[SP] v12 loaded");
         Self {
+            watch_obj: 0,
+            watch_start: 0,
             hunter_since: 0,
             spawns: 0,
             pel_idx: u32::MAX,
@@ -310,8 +350,36 @@ impl forge::Plugin for SpiritProbe {
                     let vf: VFn = unsafe { core::mem::transmute(rd32(vt + 0xd4) as usize) };
                     vf(obj, 0x10);
                     error!("[SP] f={} spawn finished layer={} obj={:#x}", f, layer, obj);
+                    self.watch_obj = obj;
+                    self.watch_start = f;
                 }
                 drop_fn(pp);
+            }
+        }
+
+        // Pantau objek efek hasil spawn: apakah masuk kolam, apa statusnya, siapa pemiliknya.
+        if self.watch_obj != 0 {
+            let d = f - self.watch_start;
+            let o = self.watch_obj;
+            if d <= 150 && (d % 10 == 0 || d == 1) {
+                error!(
+                    "[SP] f={} watch d={} obj={:#x} vt={:#x} st={} t34={:#x} owner={:#x} layer={} inpool={}",
+                    f,
+                    d,
+                    o,
+                    rd32(o),
+                    rd8(o + 0x30),
+                    rd32(o + 0x34),
+                    rd32(o + 0x140),
+                    rd32(o + 0x1b4),
+                    in_pool(sl, o)
+                );
+            }
+            if (d == 0 || d == 5) && self.spawns <= 2 {
+                dump_obj(f, o);
+            }
+            if d > 150 {
+                self.watch_obj = 0;
             }
         }
 
