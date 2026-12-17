@@ -1,7 +1,8 @@
 #![no_std]
 
-// Spirit probe v9: plugin pelacak. Tidak mengubah apa pun di game, hanya mencatat ke log.
-// Aman: tidak memanggil fungsi game dan tidak ada panggilan virtual. Hanya membaca memori.
+// Spirit probe v10: TES MEMUNCULKAN EFEK. Plugin ini MEMANGGIL fungsi pembuat efek milik game
+// (meniru cara plugin Monado) untuk memunculkan layer efek bawaan Long Sword (PEL w07_000, layer 100
+// lalu 101) milik hunter. Hanya dipanggil beberapa kali, dan tiap langkah dicatat ke log.
 // Tujuan: mengintip "kolam efek" milik manajer efek global game (objek di GLOBAL_A):
 //   - daftar PEL yang terdaftar (kita cari yang namanya memuat w07),
 //   - setiap efek hidup baru: nomor layer, pemilik, tipe.
@@ -25,6 +26,16 @@ const POOL_ARR: u32 = 0x2f0; // larik 0x90 pointer efek
 const PEL_COUNT: u32 = 0x5c;
 const PEL_ARR: u32 = 0x60;
 
+// Fungsi game (offset dari text_addr), diambil dari plugin Monado.
+const FN_SPAWN: u32 = 0x0004_0978; // buat efek: (entry, 2, layerId, params, 0) -> objek efek
+const FN_PARAM_INIT: u32 = 0x0004_0b10; // isi awal struktur parameter
+const FN_PARAM_DROP: u32 = 0x0004_0b50; // bereskan struktur parameter
+const FN_OWNER_INFO: u32 = 0x0006_be88; // (hunter) -> nilai untuk params+0xd0
+const OWNER_OFF: u32 = 0xfd0; // pemilik efek = hunter + 0xfd0
+const SPAWN_FIRST_FRAME: u32 = 300; // frame setelah hunter muncul
+const SPAWN_GAP: u32 = 300;
+const MAX_SPAWNS: u32 = 6;
+
 const BUILD_AT_FRAME: u32 = 120;
 const SCAN_EVERY: u32 = 5;
 const PEL_EVERY: u32 = 300;
@@ -36,7 +47,19 @@ const HEAP_HI: u32 = 0x1e00_0000;
 const IMG_LO: u32 = 0x0020_0000;
 const IMG_HI: u32 = 0x0240_0000;
 
+#[repr(C, align(16))]
+struct Params([u32; 0x100]);
+
+type SpawnFn = extern "C" fn(u32, u32, u32, *mut u32, u32) -> u32;
+type ParamFn = extern "C" fn(*mut u32);
+type OwnerFn = extern "C" fn(u32) -> u32;
+type VFn = extern "C" fn(u32, u32);
+
 struct SpiritProbe {
+    hunter_since: u32,
+    spawns: u32,
+    pel_idx: u32,
+    pel_res: u32,
     frames: u32,
     player_base: u32,
     hunter: u32,
@@ -90,8 +113,12 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v9 loaded");
+        error!("[SP] v10 loaded");
         Self {
+            hunter_since: 0,
+            spawns: 0,
+            pel_idx: u32::MAX,
+            pel_res: 0,
             frames: 0,
             player_base: 0,
             hunter: 0,
@@ -123,6 +150,8 @@ impl forge::Plugin for SpiritProbe {
             let h = if looks_like_object(p) && rd32(p) == 0x0194_cf64 { p } else { 0 };
             if h != self.hunter {
                 self.hunter = h;
+                self.hunter_since = f;
+                self.spawns = 0;
                 error!("[SP] f={} hunter={:#x}", f, h);
             }
         }
@@ -150,6 +179,10 @@ impl forge::Plugin for SpiritProbe {
                         continue;
                     }
                     if let Some(name) = read_name(res) {
+                        if name == "effect\\pel\\pl\\w07_000" {
+                            self.pel_idx = i;
+                            self.pel_res = res;
+                        }
                         if name.contains("w07") || name.contains("monado") {
                             self.pel_logged.push(res);
                             error!("[SP] f={} pel idx={} res={:#x} name={}", f, i, res, name);
@@ -199,6 +232,47 @@ impl forge::Plugin for SpiritProbe {
                 }
             }
             self.seen = cur;
+        }
+
+        // TES MEMUNCULKAN EFEK: layer 100 lalu 101 dari PEL w07_000, tiap SPAWN_GAP frame.
+        if self.hunter != 0
+            && self.pel_idx != u32::MAX
+            && self.spawns < MAX_SPAWNS
+            && f - self.hunter_since >= SPAWN_FIRST_FRAME + self.spawns * SPAWN_GAP
+            && (f - self.hunter_since - SPAWN_FIRST_FRAME) % SPAWN_GAP == 0
+        {
+            let layer = 100 + (self.spawns % 2);
+            self.spawns += 1;
+            let entries = rd32(sl + 0x64);
+            let entry = entries + self.pel_idx * 8;
+            if !in_heap(entries)
+                || rd32(entry + 4) != self.pel_idx
+                || rd32(rd32(sl + PEL_ARR) + self.pel_idx * 4) != self.pel_res
+            {
+                error!("[SP] f={} spawn skipped: entry check failed (entries={:#x} idx={})", f, entries, self.pel_idx);
+            } else {
+                error!("[SP] f={} spawn layer={} entry={:#x}", f, layer, entry);
+                let mut p = Params([0u32; 0x100]);
+                let pp = p.0.as_mut_ptr();
+                let init: ParamFn = unsafe { core::mem::transmute((base + FN_PARAM_INIT) as usize) };
+                let drop_fn: ParamFn = unsafe { core::mem::transmute((base + FN_PARAM_DROP) as usize) };
+                let owner_info: OwnerFn = unsafe { core::mem::transmute((base + FN_OWNER_INFO) as usize) };
+                let spawn: SpawnFn = unsafe { core::mem::transmute((base + FN_SPAWN) as usize) };
+                init(pp);
+                p.0[2] = 2; // params+8
+                unsafe { core::ptr::write((pp as *mut u8).add(0xc), 0u8) };
+                p.0[7] |= 2; // params+0x1c
+                p.0[0x34] = owner_info(self.hunter); // params+0xd0
+                let obj = spawn(entry, 2, layer, pp, 0);
+                error!("[SP] f={} spawn returned obj={:#x}", f, obj);
+                if looks_like_object(obj) {
+                    let vt = rd32(obj);
+                    let vf: VFn = unsafe { core::mem::transmute(rd32(vt + 0xd4) as usize) };
+                    vf(obj, 0x10);
+                    error!("[SP] f={} spawn finished layer={} obj={:#x}", f, layer, obj);
+                }
+                drop_fn(pp);
+            }
         }
 
         if f % TICK_EVERY == 0 {
