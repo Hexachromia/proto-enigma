@@ -366,7 +366,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v18 loaded");
+        error!("[SP] v19 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
@@ -520,11 +520,17 @@ impl forge::Plugin for SpiritProbe {
             let cnt = if cnt0 > 0x80 { 0x80 } else { cnt0 };
             let mut found = 0u32;
             let mut seen_names: Vec<String> = Vec::new();
+            let mut nloaded = 0u32;
+            let mut nchild = 0u32;
             if in_heap(arr) {
                 for i in 0..cnt {
                     let c = rd32(arr + i * 4);
                     if !in_heap(c) {
                         continue;
+                    }
+                    nchild += 1;
+                    if (rd8(c + 0x50) & 0x51) == 1 {
+                        nloaded += 1;
                     }
                     if let Some(name) = read_name(c) {
                         if name == "effect\\pel\\pl\\sp_aura" && (rd8(c + 0x50) & 0x51) == 1 {
@@ -536,7 +542,11 @@ impl forge::Plugin for SpiritProbe {
                     }
                 }
             }
-            if found != 0 {
+            let all_loaded = (nchild >= 30 && nloaded == nchild) || f - self.sp_last_try >= 1800;
+            if found != 0 && !all_loaded && f % 300 == 30 {
+                error!("[SP] f={} waiting: children loaded {}/{} (+0x68={})", f, nloaded, nchild, cnt0);
+            }
+            if found != 0 && all_loaded {
                 let rf: RegFn = unsafe { core::mem::transmute((base + FN_PEL_REGISTER) as usize) };
                 let entry = rf(sl, found);
                 let idx = if in_heap(entry) { rd32(entry + 4) } else { u32::MAX };
@@ -550,7 +560,7 @@ impl forge::Plugin for SpiritProbe {
                         error!("[SP] sp_aura group {} layers={:?}", g, ids);
                     }
                 }
-            } else if f - self.sp_last_try < 7000 && (f % 600 == 30) {
+            } else if found == 0 && f - self.sp_last_try < 7000 && (f % 600 == 30) {
                 error!("[SP] f={} arc {:#x}: children={} (+0x68) arr={:#x} names={:?}", f, ar, cnt0, arr, seen_names);
             }
         }
