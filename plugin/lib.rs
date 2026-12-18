@@ -42,6 +42,8 @@ const FN_MGR_PTR: u32 = 0x0212_6a64; // penunjuk ke manajer sumber daya (offset 
 const DTI_ARC: u32 = 0x0212_4df0; // DTI yang dipakai plugin Monado untuk memuat arc
 static ARC_PATH: &[u8] = b"arc/forge/spiritaura\0";
 type LoadFn = extern "C" fn(u32, u32, *const u8, u32) -> u32;
+const FN_PEL_REGISTER: u32 = 0x0032_68d8; // (sl, pelRes) -> entry; daftarkan PEL ke tabel global
+type RegFn = extern "C" fn(u32, u32) -> u32;
 const BUILD_AT_FRAME: u32 = 120;
 const SCAN_EVERY: u32 = 5;
 const PEL_EVERY: u32 = 120;
@@ -77,6 +79,8 @@ struct SpiritProbe {
     sp_res: u32,
     sp_loaded: u32,
     sp_last_try: u32,
+    arc_res: u32,
+    sp_diag: u32,
     pel_idx: u32,
     pel_res: u32,
     frames: u32,
@@ -362,7 +366,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v17 loaded");
+        error!("[SP] v18 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
@@ -379,6 +383,8 @@ impl forge::Plugin for SpiritProbe {
             sp_res: 0,
             sp_loaded: 0,
             sp_last_try: 0,
+            arc_res: 0,
+            sp_diag: 0,
             pel_idx: u32::MAX,
             pel_res: 0,
             frames: 0,
@@ -497,8 +503,55 @@ impl forge::Plugin for SpiritProbe {
                 let lf: LoadFn = unsafe { core::mem::transmute(fnp as usize) };
                 let r = lf(mgr, base + DTI_ARC, ARC_PATH.as_ptr(), 1);
                 error!("[SP] f={} load arc/forge/spiritaura mgr={:#x} fn={:#x} -> {:#x}", f, mgr, fnp, r);
+                if r != 0 {
+                    self.arc_res = r;
+                    self.sp_loaded = 99;
+                }
             } else if f % 600 == 0 {
                 error!("[SP] f={} loader manager not ready ({:#x})", f, mgr);
+            }
+        }
+
+        // Cari PEL kita di dalam arc yang sudah dimuat, lalu daftarkan ke tabel PEL global.
+        if self.arc_res != 0 && self.sp_res == 0 && f % 60 == 30 {
+            let ar = self.arc_res;
+            let cnt0 = rd32(ar + 0x68);
+            let arr = rd32(ar + 0x64);
+            let cnt = if cnt0 > 0x80 { 0x80 } else { cnt0 };
+            let mut found = 0u32;
+            let mut seen_names: Vec<String> = Vec::new();
+            if in_heap(arr) {
+                for i in 0..cnt {
+                    let c = rd32(arr + i * 4);
+                    if !in_heap(c) {
+                        continue;
+                    }
+                    if let Some(name) = read_name(c) {
+                        if name == "effect\\pel\\pl\\sp_aura" && (rd8(c + 0x50) & 0x51) == 1 {
+                            found = c;
+                        }
+                        if seen_names.len() < 6 {
+                            seen_names.push(name);
+                        }
+                    }
+                }
+            }
+            if found != 0 {
+                let rf: RegFn = unsafe { core::mem::transmute((base + FN_PEL_REGISTER) as usize) };
+                let entry = rf(sl, found);
+                let idx = if in_heap(entry) { rd32(entry + 4) } else { u32::MAX };
+                let ok = idx != u32::MAX && idx < rd32(sl + PEL_COUNT) && rd32(rd32(sl + PEL_ARR) + idx * 4) == found;
+                error!("[SP] f={} register sp_aura PEL res={:#x} entry={:#x} idx={} ok={}", f, found, entry, idx, ok);
+                if ok {
+                    self.sp_idx = idx;
+                    self.sp_res = found;
+                    for g in 0..5u32 {
+                        let ids = group_ids(found, g);
+                        error!("[SP] sp_aura group {} layers={:?}", g, ids);
+                    }
+                }
+            } else if f - self.sp_last_try < 7000 && (f % 600 == 30) {
+                error!("[SP] f={} arc {:#x}: children={} (+0x68) arr={:#x} names={:?}", f, ar, cnt0, arr, seen_names);
             }
         }
 
