@@ -68,6 +68,7 @@ struct SpiritProbe {
     layers: Vec<u32>,
     last_spawn: u32,
     life: Vec<(u32, u32, u32)>,
+    dumped: Vec<u32>,
     pel_idx: u32,
     pel_res: u32,
     frames: u32,
@@ -205,6 +206,89 @@ fn find_group(res: u32, layer: u32) -> Option<u32> {
     None
 }
 
+fn find_rec(res: u32, layer: u32) -> u32 {
+    for g in 0..5u32 {
+        let b = res + g * 20;
+        let cnt = rd32(b + 0x68);
+        let arr = rd32(b + 0x74);
+        if cnt == 0 || cnt > 512 || !in_heap(arr) {
+            continue;
+        }
+        for i in 0..cnt {
+            let rec = rd32(arr + i * 4);
+            if in_heap(rec) && (rd32(rec + 0x50) & 0xffff) == layer {
+                return rec;
+            }
+        }
+    }
+    0
+}
+
+// Cari teks "effect\base\cmNNN_NNN" dalam blok memori (maks len byte) dan catat.
+fn scan_base_names(p: u32, len: u32) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let pat = b"effect\\base\\";
+    let mut i = 0u32;
+    while i + 40 < len && out.len() < 12 {
+        let mut ok = true;
+        for k in 0..pat.len() {
+            if rd8(p + i + k as u32) != pat[k] {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            let mut s = String::new();
+            for k in 0..40u32 {
+                let c = rd8(p + i + k);
+                if c < 0x20 || c > 0x7e {
+                    break;
+                }
+                s.push(c as char);
+            }
+            let short = if s.len() > 12 { String::from(&s[12..]) } else { s.clone() };
+            if !out.contains(&short) {
+                out.push(short);
+            }
+            i += 12;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+// Telusuri catatan layer -> sumber daya EFL -> isi EFL yang SEDANG dimuat game.
+fn dump_efl(f: u32, res: u32, layer: u32) {
+    let rec = find_rec(res, layer);
+    if rec == 0 {
+        error!("[SP] f={} dump layer {}: record not found", f, layer);
+        return;
+    }
+    let mut w = 0u32;
+    while w < 0xb8 {
+        let v = rd32(rec + w);
+        if looks_like_object(v) || in_heap(v) {
+            if let Some(name) = read_name(v) {
+                if name.starts_with("effect") {
+                    error!("[SP] f={} layer {} rec+{:#x} -> res {:#x} name={}", f, layer, w, v, name);
+                    // cari pointer ke data EFL di dalam sumber daya itu
+                    let mut x = 0u32;
+                    while x < 0x100 {
+                        let p = rd32(v + x);
+                        if in_heap(p) && p + 0x2000 < HEAP_HI && rd32(p) == 0x004c_4645 {
+                            let names = scan_base_names(p, 0x2000);
+                            error!("[SP] f={} layer {} EFL data at {:#x} (res+{:#x}) bases={:?}", f, layer, p, x, names);
+                        }
+                        x += 4;
+                    }
+                }
+            }
+        }
+        w += 4;
+    }
+}
+
 fn parse_layers(txt: &str) -> Vec<u32> {
     let mut v: Vec<u32> = Vec::new();
     let mut cur: Option<u32> = None;
@@ -236,7 +320,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v14b loaded");
+        error!("[SP] v15 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
@@ -248,6 +332,7 @@ impl forge::Plugin for SpiritProbe {
             layers: Vec::new(),
             last_spawn: 0,
             life: Vec::new(),
+            dumped: Vec::new(),
             pel_idx: u32::MAX,
             pel_res: 0,
             frames: 0,
@@ -417,6 +502,10 @@ impl forge::Plugin for SpiritProbe {
                     error!("[SP] f={} SPAWN layers={:?}", f, self.layers);
                     let list = self.layers.clone();
                     for layer in list {
+                        if !self.dumped.contains(&layer) {
+                            self.dumped.push(layer);
+                            dump_efl(f, self.pel_res, layer);
+                        }
                         let kind = match find_group(self.pel_res, layer) {
                             Some(g) => g,
                             None => {
