@@ -13,6 +13,7 @@ extern crate alloc;
 
 use alloc::format;
 use alloc::string::String;
+use alloc::vec;
 use alloc::vec::Vec;
 use forge::log::prelude::*;
 use forge::mt::object::MtObject;
@@ -77,6 +78,7 @@ struct SpiritProbe {
     dumped: Vec<u32>,
     sp_idx: u32,
     sp_res: u32,
+    slots: Vec<(u32, u32)>,
     sp_loaded: u32,
     sp_last_try: u32,
     arc_res: u32,
@@ -366,7 +368,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v20 loaded");
+        error!("[SP] v21 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
@@ -381,6 +383,7 @@ impl forge::Plugin for SpiritProbe {
             dumped: Vec::new(),
             sp_idx: u32::MAX,
             sp_res: 0,
+            slots: vec![(u32::MAX, 0); 12],
             sp_loaded: 0,
             sp_last_try: 0,
             arc_res: 0,
@@ -474,7 +477,7 @@ impl forge::Plugin for SpiritProbe {
                             self.pel_idx = i;
                             self.pel_res = res;
                         }
-                        if name == "effect\\pel\\pl\\sp_aura" && self.sp_res != res {
+                        if name == "effect\\pel\\pl\\sp_aura_none" && self.sp_res != res {
                             self.sp_idx = i;
                             self.sp_res = res;
                             error!("[SP] f={} sp_aura PEL found idx={} res={:#x}", f, i, res);
@@ -518,7 +521,7 @@ impl forge::Plugin for SpiritProbe {
             let cnt0 = rd32(ar + 0x68);
             let arr = rd32(ar + 0x64);
             let cnt = if cnt0 > 0x80 { 0x80 } else { cnt0 };
-            let mut found = 0u32;
+            let mut found = [0u32; 12];
             let mut seen_names: Vec<String> = Vec::new();
             let mut nloaded = 0u32;
             let mut nchild = 0u32;
@@ -529,12 +532,25 @@ impl forge::Plugin for SpiritProbe {
                         continue;
                     }
                     nchild += 1;
-                    if (rd8(c + 0x50) & 0x51) == 1 {
+                    let ld = (rd8(c + 0x50) & 0x51) == 1;
+                    if ld {
                         nloaded += 1;
                     }
                     if let Some(name) = read_name(c) {
-                        if name == "effect\\pel\\pl\\sp_aura" && (rd8(c + 0x50) & 0x51) == 1 {
-                            found = c;
+                        if ld {
+                            if let Some(rest) = name.strip_prefix("effect\\pel\\pl\\sp_aura") {
+                                if let Ok(k) = rest.parse::<usize>() {
+                                    if k < 10 {
+                                        found[k] = c;
+                                    }
+                                }
+                            } else if let Some(rest) = name.strip_prefix("effect\\pel\\pl\\sp_blue") {
+                                if let Ok(k) = rest.parse::<usize>() {
+                                    if k < 2 {
+                                        found[10 + k] = c;
+                                    }
+                                }
+                            }
                         }
                         if seen_names.len() < 6 {
                             seen_names.push(name);
@@ -542,25 +558,35 @@ impl forge::Plugin for SpiritProbe {
                     }
                 }
             }
-            let all_loaded = (nchild >= 30 && nloaded == nchild) || f - self.sp_last_try >= 1800;
-            if found != 0 && !all_loaded && f % 300 == 30 {
-                error!("[SP] f={} waiting: children loaded {}/{} (+0x68={})", f, nloaded, nchild, cnt0);
+            let nfound = found.iter().filter(|x| **x != 0).count();
+            let all_loaded = (nchild >= 50 && nloaded == nchild) || f - self.sp_last_try >= 1800;
+            if nfound > 0 && !all_loaded && f % 300 == 30 {
+                error!("[SP] f={} waiting: children loaded {}/{} (+0x68={}) pel found {}", f, nloaded, nchild, cnt0, nfound);
             }
-            if found != 0 && all_loaded {
+            if nfound > 0 && all_loaded {
                 let rf: RegFn = unsafe { core::mem::transmute((base + FN_PEL_REGISTER) as usize) };
-                let entry = rf(sl, found);
-                let idx = if in_heap(entry) { rd32(entry + 4) } else { u32::MAX };
-                let ok = idx != u32::MAX && idx < rd32(sl + PEL_COUNT) && rd32(rd32(sl + PEL_ARR) + idx * 4) == found;
-                error!("[SP] f={} register sp_aura PEL res={:#x} entry={:#x} idx={} ok={}", f, found, entry, idx, ok);
-                if ok {
-                    self.sp_idx = idx;
-                    self.sp_res = found;
-                    for g in 0..5u32 {
-                        let ids = group_ids(found, g);
-                        error!("[SP] sp_aura group {} layers={:?}", g, ids);
+                for k in 0..12usize {
+                    let res = found[k];
+                    if res == 0 {
+                        continue;
+                    }
+                    let entry = rf(sl, res);
+                    let idx = if in_heap(entry) { rd32(entry + 4) } else { u32::MAX };
+                    let ok = idx != u32::MAX && idx < rd32(sl + PEL_COUNT) && rd32(rd32(sl + PEL_ARR) + idx * 4) == res;
+                    error!("[SP] f={} register slot {} PEL res={:#x} entry={:#x} idx={} ok={}", f, k, res, entry, idx, ok);
+                    if ok {
+                        self.slots[k] = (idx, res);
+                        if self.sp_res == 0 {
+                            self.sp_res = res;
+                        }
+                        let ids = group_ids(res, 1);
+                        error!("[SP] slot {} group1 layers={:?}", k, ids);
                     }
                 }
-            } else if found == 0 && f - self.sp_last_try < 7000 && (f % 600 == 30) {
+                if self.sp_res == 0 {
+                    self.sp_res = 1;
+                }
+            } else if nfound == 0 && f - self.sp_last_try < 7000 && (f % 600 == 30) {
                 error!("[SP] f={} arc {:#x}: children={} (+0x68) arr={:#x} names={:?}", f, ar, cnt0, arr, seen_names);
             }
         }
@@ -608,7 +634,7 @@ impl forge::Plugin for SpiritProbe {
             let mut keep: Vec<(u32, u32, u32)> = Vec::new();
             for e in self.life.iter() {
                 let (layer, obj, start) = *e;
-                let alive = looks_like_object(obj) && rd32(obj) == base + EFFECT_VT && rd8(obj + 0x30) == 1 && (rd32(obj + 0x34) == self.pel_res || rd32(obj + 0x34) == self.sp_res);
+                let alive = looks_like_object(obj) && rd32(obj) == base + EFFECT_VT && rd8(obj + 0x30) == 1 && (rd32(obj + 0x34) == self.pel_res || self.slots.iter().any(|x| x.1 == rd32(obj + 0x34)));
                 if !alive {
                     error!("[SP] f={} life layer={} ended after {} frames", f, layer, f - start);
                 } else if f - start >= LIFE_MAX {
@@ -629,7 +655,7 @@ impl forge::Plugin for SpiritProbe {
                 let list = self.layers.clone();
                 let entries = rd32(sl + 0x64);
                 for layer in list {
-                    let (pidx, pres) = if layer >= 900 { (self.sp_idx, self.sp_res) } else { (self.pel_idx, self.pel_res) };
+                    let (pidx, pres) = if layer >= 900 && layer < 912 { self.slots[(layer - 900) as usize] } else { (self.pel_idx, self.pel_res) };
                     if pidx == u32::MAX || pres == 0 {
                         error!("[SP] layer {} skipped: PEL not available yet", layer);
                         continue;
