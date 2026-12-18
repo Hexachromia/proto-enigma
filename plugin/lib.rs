@@ -51,7 +51,7 @@ const TICK_EVERY: u32 = 600;
 const MAX_LINES_PER_SCAN: u32 = 24;
 
 const HEAP_LO: u32 = 0x0800_0000;
-const HEAP_HI: u32 = 0x1e00_0000;
+const HEAP_HI: u32 = 0x4000_0000;
 const IMG_LO: u32 = 0x0020_0000;
 const IMG_HI: u32 = 0x0240_0000;
 
@@ -366,7 +366,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v19 loaded");
+        error!("[SP] v20 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
