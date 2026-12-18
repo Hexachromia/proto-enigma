@@ -38,9 +38,13 @@ const CFG_EVERY: u32 = 120;
 const SPAWN_GAP: u32 = 480;
 const LIFE_MAX: u32 = 1800;
 
+const FN_MGR_PTR: u32 = 0x0212_6a64; // penunjuk ke manajer sumber daya (offset dari text_addr)
+const DTI_ARC: u32 = 0x0212_4df0; // DTI yang dipakai plugin Monado untuk memuat arc
+static ARC_PATH: &[u8] = b"arc/forge/spiritaura\0";
+type LoadFn = extern "C" fn(u32, u32, *const u8, u32) -> u32;
 const BUILD_AT_FRAME: u32 = 120;
 const SCAN_EVERY: u32 = 5;
-const PEL_EVERY: u32 = 300;
+const PEL_EVERY: u32 = 120;
 const TICK_EVERY: u32 = 600;
 const MAX_LINES_PER_SCAN: u32 = 24;
 
@@ -69,6 +73,10 @@ struct SpiritProbe {
     last_spawn: u32,
     life: Vec<(u32, u32, u32)>,
     dumped: Vec<u32>,
+    sp_idx: u32,
+    sp_res: u32,
+    sp_loaded: u32,
+    sp_last_try: u32,
     pel_idx: u32,
     pel_res: u32,
     frames: u32,
@@ -354,7 +362,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v16 loaded");
+        error!("[SP] v17 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
@@ -367,6 +375,10 @@ impl forge::Plugin for SpiritProbe {
             last_spawn: 0,
             life: Vec::new(),
             dumped: Vec::new(),
+            sp_idx: u32::MAX,
+            sp_res: 0,
+            sp_loaded: 0,
+            sp_last_try: 0,
             pel_idx: u32::MAX,
             pel_res: 0,
             frames: 0,
@@ -456,12 +468,37 @@ impl forge::Plugin for SpiritProbe {
                             self.pel_idx = i;
                             self.pel_res = res;
                         }
+                        if name == "effect\\pel\\pl\\sp_aura" && self.sp_res != res {
+                            self.sp_idx = i;
+                            self.sp_res = res;
+                            error!("[SP] f={} sp_aura PEL found idx={} res={:#x}", f, i, res);
+                            for g in 0..5u32 {
+                                let ids = group_ids(res, g);
+                                error!("[SP] sp_aura group {} layers={:?}", g, ids);
+                            }
+                        }
                         if name.contains("w07") || name.contains("monado") {
                             self.pel_logged.push(res);
                             error!("[SP] f={} pel idx={} res={:#x} name={}", f, i, res, name);
                         }
                     }
                 }
+            }
+        }
+
+        // Muat arc forge milik kita (meniru plugin Monado) satu kali, ulangi maks 3x bila gagal.
+        if self.sp_res == 0 && f >= 400 && f % 60 == 0 && self.sp_loaded < 3 && (self.sp_last_try == 0 || f - self.sp_last_try >= 600) {
+            let mgr = rd32(base + FN_MGR_PTR);
+            if looks_like_object(mgr) {
+                self.sp_last_try = f;
+                self.sp_loaded += 1;
+                let vt = rd32(mgr);
+                let fnp = rd32(vt + 0x30);
+                let lf: LoadFn = unsafe { core::mem::transmute(fnp as usize) };
+                let r = lf(mgr, base + DTI_ARC, ARC_PATH.as_ptr(), 1);
+                error!("[SP] f={} load arc/forge/spiritaura mgr={:#x} fn={:#x} -> {:#x}", f, mgr, fnp, r);
+            } else if f % 600 == 0 {
+                error!("[SP] f={} loader manager not ready ({:#x})", f, mgr);
             }
         }
 
@@ -508,7 +545,7 @@ impl forge::Plugin for SpiritProbe {
             let mut keep: Vec<(u32, u32, u32)> = Vec::new();
             for e in self.life.iter() {
                 let (layer, obj, start) = *e;
-                let alive = looks_like_object(obj) && rd32(obj) == base + EFFECT_VT && rd8(obj + 0x30) == 1 && rd32(obj + 0x34) == self.pel_res;
+                let alive = looks_like_object(obj) && rd32(obj) == base + EFFECT_VT && rd8(obj + 0x30) == 1 && (rd32(obj + 0x34) == self.pel_res || rd32(obj + 0x34) == self.sp_res);
                 if !alive {
                     error!("[SP] f={} life layer={} ended after {} frames", f, layer, f - start);
                 } else if f - start >= LIFE_MAX {
@@ -520,41 +557,39 @@ impl forge::Plugin for SpiritProbe {
             self.life = keep;
         }
 
-        // Munculkan layer dari file tiap SPAWN_GAP frame.
-        if self.hunter != 0 && self.pel_idx != u32::MAX && !self.layers.is_empty() {
+        // Munculkan layer dari file tiap SPAWN_GAP frame. Layer >= 900 berasal dari PEL kita (sp_aura).
+        if self.hunter != 0 && !self.layers.is_empty() {
             let t = f - self.hunter_since;
             if t >= SPAWN_FIRST_FRAME && (self.last_spawn == 0 || f - self.last_spawn >= SPAWN_GAP) {
                 self.last_spawn = f;
+                error!("[SP] f={} SPAWN layers={:?}", f, self.layers);
+                let list = self.layers.clone();
                 let entries = rd32(sl + 0x64);
-                let entry = entries + self.pel_idx * 8;
-                if !in_heap(entries)
-                    || rd32(entry + 4) != self.pel_idx
-                    || rd32(rd32(sl + PEL_ARR) + self.pel_idx * 4) != self.pel_res
-                {
-                    error!("[SP] f={} spawn skipped: entry check failed", f);
-                } else {
-                    error!("[SP] f={} SPAWN layers={:?}", f, self.layers);
-                    let list = self.layers.clone();
-                    for layer in list {
-                        if !self.dumped.contains(&layer) {
-                            self.dumped.push(layer);
-                            dump_efl(f, self.pel_res, layer);
+                for layer in list {
+                    let (pidx, pres) = if layer >= 900 { (self.sp_idx, self.sp_res) } else { (self.pel_idx, self.pel_res) };
+                    if pidx == u32::MAX || pres == 0 {
+                        error!("[SP] layer {} skipped: PEL not available yet", layer);
+                        continue;
+                    }
+                    let entry = entries + pidx * 8;
+                    if !in_heap(entries) || rd32(entry + 4) != pidx || rd32(rd32(sl + PEL_ARR) + pidx * 4) != pres {
+                        error!("[SP] layer {} skipped: entry check failed", layer);
+                        continue;
+                    }
+                    let kind = match find_group(pres, layer) {
+                        Some(g) => g,
+                        None => {
+                            error!("[SP] layer {} not found in PEL", layer);
+                            continue;
                         }
-                        let kind = match find_group(self.pel_res, layer) {
-                            Some(g) => g,
-                            None => {
-                                error!("[SP] layer {} not found in PEL", layer);
-                                continue;
-                            }
-                        };
-                        let obj = spawn_layer(base, entry, self.hunter, kind, layer);
-                        if obj != 0 {
-                            if self.life.len() < 96 {
-                                self.life.push((layer, obj, f));
-                            }
-                        } else {
-                            error!("[SP] f={} layer {} spawn returned null", f, layer);
+                    };
+                    let obj = spawn_layer(base, entry, self.hunter, kind, layer);
+                    if obj != 0 {
+                        if self.life.len() < 96 {
+                            self.life.push((layer, obj, f));
                         }
+                    } else {
+                        error!("[SP] f={} layer {} spawn returned null", f, layer);
                     }
                 }
             }
