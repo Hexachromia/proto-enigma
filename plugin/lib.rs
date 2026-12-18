@@ -36,7 +36,7 @@ const FN_OWNER_INFO: u32 = 0x0006_be88; // (hunter) -> nilai untuk params+0xd0
 const OWNER_OFF: u32 = 0xfd0; // pemilik efek = hunter + 0xfd0
 const SPAWN_FIRST_FRAME: u32 = 300; // frame setelah hunter muncul
 const CFG_EVERY: u32 = 120;
-const SPAWN_GAP: u32 = 480;
+const SPAWN_GAP: u32 = 240;
 const LIFE_MAX: u32 = 1800;
 
 const FN_MGR_PTR: u32 = 0x0212_6a64; // penunjuk ke manajer sumber daya (offset dari text_addr)
@@ -368,7 +368,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v21 loaded");
+        error!("[SP] v22 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
@@ -629,17 +629,24 @@ impl forge::Plugin for SpiritProbe {
             self.seen = cur;
         }
 
-        // Umur efek buatan kita.
-        if f % 15 == 0 && !self.life.is_empty() {
+        // Umur efek buatan kita: dicek tiap frame, dicatat pada umur tertentu.
+        if !self.life.is_empty() {
             let mut keep: Vec<(u32, u32, u32)> = Vec::new();
             for e in self.life.iter() {
                 let (layer, obj, start) = *e;
-                let alive = looks_like_object(obj) && rd32(obj) == base + EFFECT_VT && rd8(obj + 0x30) == 1 && (rd32(obj + 0x34) == self.pel_res || self.slots.iter().any(|x| x.1 == rd32(obj + 0x34)));
+                let age = f - start;
+                let vt_ok = looks_like_object(obj) && rd32(obj) == base + EFFECT_VT;
+                let st = if vt_ok { rd8(obj + 0x30) } else { 255 };
+                let res_ok = vt_ok && (rd32(obj + 0x34) == self.pel_res || self.slots.iter().any(|x| x.1 == rd32(obj + 0x34)));
+                let alive = vt_ok && st == 1 && res_ok;
                 if !alive {
-                    error!("[SP] f={} life layer={} ended after {} frames", f, layer, f - start);
-                } else if f - start >= LIFE_MAX {
-                    error!("[SP] f={} life layer={} STILL ALIVE after {} frames", f, layer, f - start);
+                    error!("[SP] f={} life layer={} ended after {} frames (vt_ok={} st={} res_ok={})", f, layer, age, vt_ok, st, res_ok);
+                } else if age >= LIFE_MAX {
+                    error!("[SP] f={} life layer={} STILL ALIVE after {} frames", f, layer, age);
                 } else {
+                    if age == 1 || age == 5 || age == 30 || age == 90 || age == 180 {
+                        error!("[SP] f={} life layer={} alive age={} st={} res={:#x}", f, layer, age, st, rd32(obj + 0x34));
+                    }
                     keep.push(*e);
                 }
             }
