@@ -258,7 +258,50 @@ fn scan_base_names(p: u32, len: u32) -> Vec<String> {
     out
 }
 
-// Telusuri catatan layer -> sumber daya EFL -> isi EFL yang SEDANG dimuat game.
+// Intip sumber daya EFL yang dimuat game: telusuri pointer sampai 2 tingkat, cari teks "effect\base\...".
+fn probe_res(f: u32, layer: u32, tag: &str, res: u32) {
+    let mut line = String::new();
+    let mut w = 0u32;
+    while w < 0x60 {
+        line.push_str(&format!("{:08x} ", rd32(res + w)));
+        if w % 32 == 28 {
+            error!("[SP] f={} L{} {} res+{:#x}: {}", f, layer, tag, w - 28, line);
+            line.clear();
+        }
+        w += 4;
+    }
+    let mut hits = 0u32;
+    let mut x = 0u32;
+    while x < 0x80 && hits < 8 {
+        let p = rd32(res + x);
+        if in_heap(p) && p != res && p + 0x1000 < HEAP_HI {
+            let n1 = scan_base_names(p, 0xc00);
+            if !n1.is_empty() {
+                hits += 1;
+                error!("[SP] f={} L{} {} res+{:#x} -> {:#x} bases={:?}", f, layer, tag, x, p, n1);
+            } else {
+                let mut y = 0u32;
+                while y < 0x60 {
+                    let q = rd32(p + y);
+                    if in_heap(q) && q != p && q != res && q + 0x1000 < HEAP_HI {
+                        let n2 = scan_base_names(q, 0xc00);
+                        if !n2.is_empty() {
+                            hits += 1;
+                            error!(
+                                "[SP] f={} L{} {} res+{:#x} -> {:#x}+{:#x} -> {:#x} bases={:?}",
+                                f, layer, tag, x, p, y, q, n2
+                            );
+                        }
+                    }
+                    y += 4;
+                }
+            }
+        }
+        x += 4;
+    }
+    error!("[SP] f={} L{} {} probe done hits={}", f, layer, tag, hits);
+}
+
 fn dump_efl(f: u32, res: u32, layer: u32) {
     let rec = find_rec(res, layer);
     if rec == 0 {
@@ -268,20 +311,11 @@ fn dump_efl(f: u32, res: u32, layer: u32) {
     let mut w = 0u32;
     while w < 0xb8 {
         let v = rd32(rec + w);
-        if looks_like_object(v) || in_heap(v) {
+        if in_heap(v) {
             if let Some(name) = read_name(v) {
                 if name.starts_with("effect") {
                     error!("[SP] f={} layer {} rec+{:#x} -> res {:#x} name={}", f, layer, w, v, name);
-                    // cari pointer ke data EFL di dalam sumber daya itu
-                    let mut x = 0u32;
-                    while x < 0x100 {
-                        let p = rd32(v + x);
-                        if in_heap(p) && p + 0x2000 < HEAP_HI && rd32(p) == 0x004c_4645 {
-                            let names = scan_base_names(p, 0x2000);
-                            error!("[SP] f={} layer {} EFL data at {:#x} (res+{:#x}) bases={:?}", f, layer, p, x, names);
-                        }
-                        x += 4;
-                    }
+                    probe_res(f, layer, "efl", v);
                 }
             }
         }
@@ -320,7 +354,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v15 loaded");
+        error!("[SP] v16 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
