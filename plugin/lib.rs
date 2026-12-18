@@ -368,7 +368,7 @@ impl forge::Plugin for SpiritProbe {
     const NAME: &'static str = "Spirit probe";
 
     fn new() -> Self {
-        error!("[SP] v22 loaded");
+        error!("[SP] v23 loaded");
         Self {
             watch_obj: 0,
             watch_start: 0,
@@ -422,6 +422,13 @@ impl forge::Plugin for SpiritProbe {
                 self.hunter = h;
                 self.hunter_since = f;
                 self.last_spawn = 0;
+                // Quest/hunter baru: muat & daftarkan ulang arc kita (tabel efek game dibangun ulang).
+                self.sp_res = 0;
+                self.slots = vec![(u32::MAX, 0); 12];
+                self.arc_res = 0;
+                self.sp_loaded = 0;
+                self.sp_last_try = 0;
+                self.life.clear();
                 error!("[SP] f={} hunter={:#x}", f, h);
             }
         }
@@ -496,7 +503,7 @@ impl forge::Plugin for SpiritProbe {
         }
 
         // Muat arc forge milik kita (meniru plugin Monado) satu kali, ulangi maks 3x bila gagal.
-        if self.sp_res == 0 && f >= 400 && f % 60 == 0 && self.sp_loaded < 3 && (self.sp_last_try == 0 || f - self.sp_last_try >= 600) {
+        if self.sp_res == 0 && self.hunter != 0 && f - self.hunter_since >= 150 && f % 60 == 0 && self.sp_loaded < 3 && (self.sp_last_try == 0 || f - self.sp_last_try >= 600) {
             let mgr = rd32(base + FN_MGR_PTR);
             if looks_like_object(mgr) {
                 self.sp_last_try = f;
